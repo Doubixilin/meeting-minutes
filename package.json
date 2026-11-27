@@ -81,7 +81,7 @@
       "perMachine": false,
       "runAfterFinish": true,
       "shortcutName": "会议纪要",
-      "artifactName": "会议纪要-安装包-${version}.${ext}"
+      "artifactName": "MeetingMinutes-Setup-${version}-win-x64.${ext}"
     }
   }
 }

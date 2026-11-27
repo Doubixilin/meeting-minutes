@@ -177,7 +177,7 @@ flowchart LR
 
 ### Windows（10 / 11，64 位）
 
-1. 到 [Releases](../../releases) 页面下载 `会议纪要-安装包-x.y.z.exe`（约 1.1 GB，语音模型已经在里面，装完就能用）。
+1. 到 [Releases](../../releases) 页面下载 `MeetingMinutes-Setup-x.y.z-win-x64.exe`（约 1.1 GB，语音模型已经在里面，装完就能用）。
 2. 双击安装。安装包没有代码签名，Windows 会提示“已保护你的电脑”，点“更多信息 → 仍要运行”。
 3. 装完桌面和开始菜单里有“会议纪要”。
 
