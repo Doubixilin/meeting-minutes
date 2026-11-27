@@ -18,13 +18,22 @@
 
 上面的模型都**没有改动**，只是把原始模型转换成了 ONNX 格式并做了 int8 量化（转换和量化由 sherpa-onnx 项目完成，本项目直接使用它发布的文件）。SenseVoice、Fun-ASR、CT-Transformer、3D-Speaker 由阿里巴巴达摩院 / 通义实验室的团队发布，模型名称保持原样。
 
+## 文字识别模型
+
+| 模型 | 用途 | 来源 | 许可 |
+|---|---|---|---|
+| PP-OCRv5 mobile 文字检测模型 | 找出截图上每一行字的位置 | [PaddlePaddle/PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)，由 [RapidOCR](https://github.com/RapidAI/RapidOCR) 转换成 ONNX 格式（v3.4.0） | Apache License 2.0 |
+| PP-OCRv5 mobile 文字识别模型和字表 | 认出每一行是什么字 | 同上 | Apache License 2.0 |
+
+这两个文字识别模型同样**没有改动**，由 RapidOCR 项目从 PaddleOCR 发布的原始模型转换成 ONNX 格式，本项目直接使用它发布的文件。PP-OCRv5 由百度飞桨（PaddlePaddle）团队发布。
+
 ## 程序和运行库
 
 | 组件 | 用途 | 来源 | 许可 |
 |---|---|---|---|
 | sherpa-onnx | 在本机运行上面的模型 | [k2-fsa/sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) | Apache License 2.0 |
-| ONNX Runtime | sherpa-onnx 依赖的推理库 | [microsoft/onnxruntime](https://github.com/microsoft/onnxruntime) | MIT，Copyright (c) Microsoft Corporation |
-| FFmpeg 6.1.1（Windows，gyan.dev 的 essentials 构建） | 解码导入的音视频、压缩录音 | 经 [ffmpeg-static](https://github.com/eugeneware/ffmpeg-static) 取得；构建来自 [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) | GNU GPL v3 或更新版本 |
+| ONNX Runtime | sherpa-onnx 依赖的推理库；文字识别另用一份（npm 包 onnxruntime-node） | [microsoft/onnxruntime](https://github.com/microsoft/onnxruntime) | MIT，Copyright (c) Microsoft Corporation |
+| FFmpeg 6.1.1（Windows，gyan.dev 的 essentials 构建） | 解码导入的音视频、压缩录音、整理录屏、从视频里截图 | 经 [ffmpeg-static](https://github.com/eugeneware/ffmpeg-static) 取得；构建来自 [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) | GNU GPL v3 或更新版本 |
 | Electron（含 Chromium、Node.js） | 应用的运行框架 | [electron/electron](https://github.com/electron/electron) | MIT；Chromium 等组件的许可见安装目录里的 `LICENSES.chromium.html` |
 
 ### 关于 FFmpeg

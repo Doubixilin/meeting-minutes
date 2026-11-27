@@ -1,5 +1,5 @@
 'use strict';
-// 下载本地语音模型到 models/（共约 1.3 GB）。已存在的文件会跳过。
+// 下载本地语音模型和文字识别模型到 models/（共约 1.3 GB）。已存在的文件会跳过。
 // 用法：node scripts/fetch-models.js          全部下载
 //       node scripts/fetch-models.js --fast   只下载“快速”模式需要的（约 280 MB）
 const fs = require('fs');
@@ -10,6 +10,7 @@ const { execFileSync } = require('child_process');
 const DIR = path.join(__dirname, '..', 'models');
 const GH = 'https://github.com/k2-fsa/sherpa-onnx/releases/download';
 const HF = 'https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main';
+const OCR = 'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.4.0';
 const NANO = 'sherpa-onnx-funasr-nano-int8-2025-12-30';
 const PUNCT = 'sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8';
 
@@ -19,6 +20,10 @@ const FILES = [
   { name: 'sense-voice/tokens.txt', url: `${HF}/tokens.txt` },
   { name: 'silero_vad.onnx', url: `${GH}/asr-models/silero_vad.onnx`, size: 643854 }, // 断句
   { name: 'speaker-embedding.onnx', url: `${GH}/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx`, size: 39593762 }, // 声纹
+  // 录屏画面上的文字识别（PP-OCRv5 小模型，由 RapidOCR 项目转换成 ONNX 格式）
+  { name: 'ocr/det.onnx', url: `${OCR}/onnx/PP-OCRv5/det/ch_PP-OCRv5_mobile_det.onnx`, size: 4819576 }, // 找出每一行字在哪
+  { name: 'ocr/rec.onnx', url: `${OCR}/onnx/PP-OCRv5/rec/ch_PP-OCRv5_rec_mobile_infer.onnx`, size: 16631306 }, // 认字
+  { name: 'ocr/dict.txt', url: `${OCR}/paddle/PP-OCRv5/rec/ch_PP-OCRv5_rec_mobile_infer/ppocrv5_dict.txt`, size: 74012 }, // 字表
 ];
 // 压缩包：下载后只取出需要的文件
 const ARCHIVES = [

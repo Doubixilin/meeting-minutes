@@ -9,15 +9,20 @@ const voice = require('./voice');
 const { diarize } = require('./speakers');
 const { modelPaths, createAsr, cleanText } = require('./asr');
 const { itn } = require('./itn');
+const { fixLoops } = require('./loops');
 
 const SR = 16000;
 
-// 用 ffmpeg 把任意音频解成 16k 单声道 float32
+// 用 ffmpeg 把任意音频解成 16k 单声道的采样（-1 到 1 之间的小数）。
+// 故意先解成 16 位整数再换算，而不是让 ffmpeg 直接给小数：
+// 手机或录音软件导出的 mp3 / m4a 常常做过降噪，没人说话的地方是“绝对的静音”。断句模型在这种过于干净的声音上会漏掉近一半的人声
+// （实测一段两小时的会议：直接用小数只切出 2491 秒人声，换成 16 位是约两倍，和实际说话量相符）。
+// 16 位整数自带的那一点点舍入噪声正好够用；应用自己录的音本来就是 16 位，所以只有导入的文件受影响。
 function decodeAudio(ffmpeg, file, channel) {
   return new Promise((resolve, reject) => {
     // channel：两路录音压在同一个立体声文件里时，只取其中一个声道
     const pick = Number.isInteger(channel) ? ['-af', `pan=mono|c0=c${channel}`] : ['-ac', '1'];
-    const ff = spawn(ffmpeg, ['-v', 'error', '-nostdin', '-i', file, '-vn', ...pick, '-ar', String(SR), '-f', 'f32le', 'pipe:1'], { windowsHide: true });
+    const ff = spawn(ffmpeg, ['-v', 'error', '-nostdin', '-i', file, '-vn', ...pick, '-ar', String(SR), '-f', 's16le', 'pipe:1'], { windowsHide: true });
     const chunks = [];
     let err = '';
     ff.stdout.on('data', (c) => chunks.push(c));
@@ -26,9 +31,9 @@ function decodeAudio(ffmpeg, file, channel) {
     ff.on('close', (code) => {
       if (code !== 0) return reject(new Error('音频解码失败：' + err.trim().split('\n').pop()));
       const buf = Buffer.concat(chunks);
-      const n = Math.floor(buf.length / 4);
+      const n = Math.floor(buf.length / 2);
       const samples = new Float32Array(n);
-      for (let i = 0; i < n; i++) samples[i] = buf.readFloatLE(i * 4);
+      for (let i = 0; i < n; i++) samples[i] = buf.readInt16LE(i * 2) / 32768;
       resolve(samples);
     });
   });
@@ -44,6 +49,7 @@ async function transcribeTrack(sherpa, models, samples, opts, onProgress) {
   if (duration < 0.3) return { duration, segments: [], voices: {} };
 
   let raw = opts.raw || null; // 录音时已经实时识别过，就不再识别第二遍
+  let loops = 0; // 修了几段“原地打转”的识别结果
   if (!raw) {
     // 1. 断句：只留有人说话的片段
     const vad = new sherpa.Vad({
@@ -70,10 +76,17 @@ async function transcribeTrack(sherpa, models, samples, opts, onProgress) {
 
     // 2. 逐段识别
     const asr = createAsr(sherpa, models, { engine: opts.engine, hotwords: opts.hotwords, language: opts.language, threads });
+    // 高精度模型偶尔会卡在一个词上重复几百遍（见 loops.js）：这种段落换快速模型重听。快速模型用到时才加载
+    let backup = null;
+    const redo = asr.engine === 'accurate' ? (samples) => {
+      if (!backup) backup = createAsr(sherpa, models, { engine: 'fast', language: opts.language, threads });
+      return backup.decode(samples);
+    } : null;
     raw = [];
     for (let i = 0; i < pieces.length; i++) {
       const p = pieces[i];
-      const r = await asr.decode(p.samples);
+      const r = await fixLoops(await asr.decode(p.samples), redo && (() => redo(p.samples)));
+      if (r.loop) loops++;
       if (r.text) {
         raw.push({
           start: p.start / SR,
@@ -89,12 +102,12 @@ async function transcribeTrack(sherpa, models, samples, opts, onProgress) {
 
   // 3. 区分说话人：逐句比对声纹（见 speakers.js），同时得到每个人的声纹
   if (!raw.length) return { duration, segments: [], voices: {} };
-  if (opts.diarize === false) return { duration, segments: raw.map((r) => ({ start: r.start, end: r.end, speaker: 0, text: itn(r.text) })), voices: {} };
+  if (opts.diarize === false) return { duration, segments: raw.map((r) => ({ start: r.start, end: r.end, speaker: 0, text: itn(r.text) })), voices: {}, loops };
   onProgress?.({ stage: 'speakers', done: 0, total: 1 });
   const extractor = voice.createExtractor(sherpa, models, Math.min(4, threads));
   const r = diarize(extractor, samples, raw, (ratio) => onProgress?.({ stage: 'speakers', done: ratio, total: 1 }));
   onProgress?.({ stage: 'speakers', done: 1, total: 1 });
-  return { duration, segments: r.segments, voices: r.voices };
+  return { duration, segments: r.segments, voices: r.voices, loops };
 }
 
 async function transcribe({ tracks, modelsDir, ffmpeg = 'ffmpeg', language, numSpeakers, raw, engine, hotwords, onProgress }) {
@@ -103,6 +116,7 @@ async function transcribe({ tracks, modelsDir, ffmpeg = 'ffmpeg', language, numS
   const all = [];
   const voices = {}; // 说话人标签 → 声纹
   let duration = 0;
+  let loops = 0;
   const t0 = Date.now();
   for (let k = 0; k < tracks.length; k++) {
     const tr = tracks[k];
@@ -111,6 +125,7 @@ async function transcribe({ tracks, modelsDir, ffmpeg = 'ffmpeg', language, numS
     const r = await transcribeTrack(sherpa, models, samples, { language, engine, hotwords, numSpeakers: tracks.length === 1 ? numSpeakers : 0, raw: raw && raw[k] },
       (p) => onProgress?.({ track: k, tracks: tracks.length, ...p }));
     duration = Math.max(duration, r.duration);
+    loops += r.loops || 0;
     const prefix = tracks.length > 1 || tr.label ? (tr.label || `音轨${k + 1}`) : '说话人';
     // 说话人按出场顺序编号
     const order = new Map();
@@ -144,7 +159,7 @@ async function transcribe({ tracks, modelsDir, ffmpeg = 'ffmpeg', language, numS
   for (const m of merged) m.end = round(m.end);
   const left = new Set(merged.map((m) => m.speaker));
   for (const k of Object.keys(voices)) if (!left.has(k)) delete voices[k];
-  return { duration: round(duration), elapsed: round((Date.now() - t0) / 1000), segments: merged, voices };
+  return { duration: round(duration), elapsed: round((Date.now() - t0) / 1000), segments: merged, voices, loops };
 }
 
 const round = (x) => Math.round(x * 100) / 100;

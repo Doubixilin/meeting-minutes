@@ -6,6 +6,12 @@
   const SR = 16000;
   const CHUNK = 4000; // 0.25 秒一包
   const TAPS = 48;
+  // 录屏：投屏的幻灯片、文档基本是静止画面，每秒 10 帧足够，文件也小
+  const SCREEN_FPS = 10;
+  const VIDEO_TYPES = [
+    ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'mp4'], ['video/mp4;codecs=avc1.42E01F,mp4a.40.2', 'mp4'], ['video/mp4', 'mp4'],
+    ['video/webm;codecs=vp9,opus', 'webm'], ['video/webm;codecs=vp8,opus', 'webm'], ['video/webm', 'webm'],
+  ];
 
   // 低通滤波器系数（截止在 7.2kHz 左右，按输入采样率算），降采样前必须先滤，否则高频会折叠成杂音
   function lowpass(inRate) {
@@ -138,9 +144,13 @@
       this.onLevel = null;
       this.onTrackEnded = null;
       this.onStats = null;
+      this.onScreenEnded = null; // 录屏中途断了（比如那块屏幕被拔掉）
       this.info = {};
       this.timing = {};
       this.warnings = [];
+      this.videoTrack = null; // 屏幕画面
+      this.video = null; // 录屏的参数：{ mime, ext, width, height, label }
+      this.mr = null; this.videoQueue = Promise.resolve(); this.mixCtx = null;
     }
 
     get seconds() {
@@ -184,7 +194,36 @@
       return stream;
     }
 
-    /** @param {{system:boolean, micId?:string, denoise?:boolean}} opts 返回实际录上的音轨名 */
+    // 录屏：一次把屏幕画面和电脑声音一起要来。返回 { sys: 电脑声音（没要或没拿到是 null）, video: 画面 }
+    async _screen(opts) {
+      const raw = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+      let stream;
+      try {
+        await api.call('sys:video', 'record', { displayId: opts.screen.displayId || '', audio: !!opts.system });
+        stream = await navigator.mediaDevices.getDisplayMedia({ audio: opts.system ? raw : false, video: { frameRate: { ideal: SCREEN_FPS, max: SCREEN_FPS }, width: { max: 3840 }, height: { max: 2160 } } });
+      } catch (e) {
+        // 屏幕拿不到（多半是没给录屏权限）：这次不录屏，电脑声音照原来的办法取
+        console.warn('录屏没有开起来：' + e.message);
+        this.warnings.push('screen'); this.screenError = e.message || String(e);
+        await api.call('sys:video', 'frame').catch(() => {});
+        return { sys: opts.system ? await this._system() : null, video: null };
+      } finally { api.call('sys:video', 'frame').catch(() => {}); }
+      const video = stream.getVideoTracks()[0] || null;
+      if (!video || video.readyState === 'ended') { this.warnings.push('screen'); this.screenError = '系统没有给出画面'; }
+      try { await video?.applyConstraints({ frameRate: { ideal: SCREEN_FPS, max: SCREEN_FPS } }); } catch {}
+      let sys = null;
+      if (opts.system) {
+        const at = stream.getAudioTracks()[0];
+        if (at && at.readyState !== 'ended') { try { await at.applyConstraints(raw); } catch {} sys = new MediaStream([at]); }
+        else {
+          // 画面有了但声音没有：声音单独再取一次
+          try { sys = await this._system(); } catch (e) { console.warn('系统声音不可用：' + e.message); }
+        }
+      }
+      return { sys, video: video && video.readyState !== 'ended' ? video : null };
+    }
+
+    /** @param {{system:boolean, micId?:string, denoise?:boolean, screen?:{displayId?:string}}} opts 返回实际录上的音轨名 */
     async start(opts) {
       this.warnings = [];
       const streams = {};
@@ -194,27 +233,34 @@
       const timed = (name, p) => p.finally(() => { this.timing[name] = Math.round(performance.now() - t0); });
       // 蓝牙耳机的麦克风要一两秒才打得开。Windows 上两路同时打开，少等一会儿；
       // Mac 上第一次用会弹两个系统权限窗口，还是一个一个来。
-      const sysP = opts.system && api.platform !== 'darwin' ? timed('电脑声音', this._system()).then((v) => ({ v }), (e) => ({ e })) : null;
+      const grab = opts.screen ? () => this._screen(opts) : opts.system ? () => this._system().then((sys) => ({ sys, video: null })) : null;
+      const grabName = opts.screen ? (opts.system ? '屏幕和电脑声音' : '屏幕') : '电脑声音';
+      const sysP = grab && api.platform !== 'darwin' ? timed(grabName, grab()).then((v) => ({ v }), (e) => ({ e })) : null;
+      const drop = (r) => { if (!r) return; if (r.sys) for (const t of r.sys.getTracks()) t.stop(); if (r.video) r.video.stop(); };
       try { streams.mic = await timed('麦克风', this._mic(opts)); }
       catch (e) {
         // 台式机可能根本没接麦克风：线上会议还能只录电脑里的声音
         if (e.code === 'mic-denied' || e.name === 'NotAllowedError' || !opts.system) {
-          if (sysP) sysP.then((r) => { if (r.v) for (const t of r.v.getTracks()) t.stop(); });
+          if (sysP) sysP.then((r) => drop(r.v));
           if (e.name === 'NotFoundError') throw new Error('没有找到麦克风，请接上麦克风或带麦的耳机');
           throw e;
         }
         micError = e; this.warnings.push('mic'); console.warn('麦克风不可用：' + e.message);
       }
-      if (opts.system) {
+      if (grab) {
+        let got = null;
         try {
-          if (sysP) { const r = await sysP; if (r.e) throw r.e; streams.sys = r.v; }
-          else streams.sys = await timed('电脑声音', this._system());
+          if (sysP) { const r = await sysP; if (r.e) throw r.e; got = r.v; }
+          else got = await timed(grabName, grab());
         } catch (e) {
-          this.warnings.push('sys'); console.warn('系统声音不可用：' + e.message);
-          if (micError) throw new Error(micError.name === 'NotFoundError' ? '没有找到麦克风，也没有拿到电脑里的声音' : micError.message);
+          console.warn('系统声音不可用：' + e.message);
+          if (opts.system && micError) throw new Error(micError.name === 'NotFoundError' ? '没有找到麦克风，也没有拿到电脑里的声音' : micError.message);
         }
+        if (got?.sys) streams.sys = got.sys; else if (opts.system) this.warnings.push('sys');
+        this.videoTrack = got?.video || null;
+        if (opts.system && !streams.sys && micError) { drop(got); this.videoTrack = null; throw new Error(micError.name === 'NotFoundError' ? '没有找到麦克风，也没有拿到电脑里的声音' : micError.message); }
       }
-      if (!Object.keys(streams).length) throw new Error('没有可以录的声音来源');
+      if (!Object.keys(streams).length) { if (this.videoTrack) { this.videoTrack.stop(); this.videoTrack = null; } throw new Error('没有可以录的声音来源'); }
       // 实际用上的设备和参数
       this.info = {};
       for (const [name, stream] of Object.entries(streams)) {
@@ -228,7 +274,45 @@
         tap.run();
       }
       this.base = 0; this.spanStart = performance.now(); this.recording = true;
+      if (this.videoTrack) this._prepareVideo();
       return Object.keys(this.taps);
+    }
+
+    // 选好录屏的格式（这时还不开始写，等主进程把文件建好）
+    _prepareVideo() {
+      const vt = this.videoTrack; let st = {};
+      try { st = vt.getSettings(); } catch {}
+      const pick = VIDEO_TYPES.find(([m]) => MediaRecorder.isTypeSupported(m));
+      if (!pick) { this.warnings.push('screen'); this.screenError = '这台电脑不支持录制视频'; vt.stop(); this.videoTrack = null; return; }
+      this.video = { mime: pick[0], ext: pick[1], width: st.width || 0, height: st.height || 0, label: vt.label || '' };
+      this.info.screen = { label: vt.label, settings: st };
+      vt.addEventListener('ended', () => { if (!this.done && this.onScreenEnded) this.onScreenEnded(); });
+    }
+
+    /** 开始把屏幕录成视频。要在主进程建好文件之后调用：第一小段里有文件头，丢了整个视频就打不开。 */
+    startVideo() {
+      const vt = this.videoTrack;
+      if (!vt || !this.video || this.mr) return false;
+      const tracks = [vt];
+      // 视频里带上声音（麦克风和电脑声音混在一起），单独拿出去也能看。识别用的录音另外单独存，不受这里影响。
+      try {
+        const ctx = new AudioContext(); const dest = ctx.createMediaStreamDestination();
+        for (const t of Object.values(this.taps)) ctx.createMediaStreamSource(new MediaStream([t.track.clone()])).connect(dest);
+        this.mixCtx = ctx; tracks.push(dest.stream.getAudioTracks()[0]);
+      } catch (e) { console.warn('视频里没能带上声音：' + e.message); }
+      const px = (this.video.width || 1920) * (this.video.height || 1080);
+      // 每 4 秒一个关键帧：视频是按关键帧一段一段交出来的，不设的话画面不动时很久才交一次，中途崩溃会丢一大段；回看时拖动也更快
+      const mr = new MediaRecorder(new MediaStream(tracks), { mimeType: this.video.mime, videoBitsPerSecond: Math.round(Math.max(1.2e6, Math.min(6e6, px * 1.0))), audioBitsPerSecond: 96000, videoKeyFrameIntervalDuration: 4000 });
+      mr.ondataavailable = (e) => {
+        if (!e.data || !e.data.size) return;
+        // 一段一段按顺序送，不能乱
+        this.videoQueue = this.videoQueue.then(async () => { api.videoChunk(new Uint8Array(await e.data.arrayBuffer())); }).catch(() => {});
+      };
+      mr.onerror = (e) => { console.warn('录屏出错：' + (e.error?.message || e.error || '')); };
+      mr.start(2000);
+      if (!this.recording) mr.pause();
+      this.mr = mr;
+      return true;
     }
 
     // 把各路补到同一个长度（没声音时系统可能不送帧，那一路会短）
@@ -246,11 +330,12 @@
       this.base = target;
     }
 
-    pause() { if (this.recording) { this._endSpan(); this.paused = true; } }
+    pause() { if (this.recording) { this._endSpan(); this.paused = true; try { if (this.mr?.state === 'recording') this.mr.pause(); } catch {} } }
     resume() {
       if (!this.paused) return;
       for (const t of Object.values(this.taps)) t.epochTs = null;
       this.spanStart = performance.now(); this.recording = true; this.paused = false;
+      try { if (this.mr?.state === 'paused') this.mr.resume(); } catch {}
     }
 
     async stop() {
@@ -259,6 +344,15 @@
       const gaps = Object.fromEntries(Object.values(this.taps).map((t) => [t.name, t.gaps]));
       for (const t of Object.values(this.taps)) t.stats();
       api.log('录音结束，共 ' + (this.base / SR).toFixed(1) + ' 秒，补静音次数：' + JSON.stringify(gaps));
+      this.done = true;
+      // 先让录屏把最后一小段交出来并送完，再关声音
+      if (this.mr && this.mr.state !== 'inactive') {
+        await new Promise((resolve) => { const t = setTimeout(resolve, 4000); this.mr.onstop = () => { clearTimeout(t); resolve(); }; try { this.mr.stop(); } catch { clearTimeout(t); resolve(); } });
+      }
+      await this.videoQueue;
+      this.mr = null;
+      if (this.videoTrack) { this.videoTrack.stop(); this.videoTrack = null; }
+      if (this.mixCtx) { try { await this.mixCtx.close(); } catch {} this.mixCtx = null; }
       for (const t of Object.values(this.taps)) await t.stop();
       this.taps = {};
       this.paused = false;

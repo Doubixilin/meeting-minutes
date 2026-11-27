@@ -1,5 +1,5 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, dialog, shell, session, desktopCapturer, utilityProcess, powerSaveBlocker, systemPreferences, clipboard, nativeTheme, Menu, safeStorage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, session, desktopCapturer, utilityProcess, powerSaveBlocker, systemPreferences, clipboard, nativeTheme, Menu, safeStorage, screen: displays } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
@@ -11,6 +11,11 @@ const { toPlainText, fmtTime } = require('./engine/transcribe');
 const { matchVoice, cosine } = require('./engine/voice');
 const { hasAccurate, hotwordsFrom } = require('./engine/asr');
 const formal = require('./engine/formal');
+const { probe } = require('./engine/pages');
+const { hasOcr } = require('./engine/ocr');
+const screenText = require('./engine/screen-text');
+const glossary = require('./engine/glossary');
+const { liveTidier } = require('./engine/tidy');
 
 const IS_MAC = process.platform === 'darwin';
 const IS_WIN = process.platform === 'win32';
@@ -41,6 +46,8 @@ let win = null;
 let store = null;
 // 采集电脑声音时“画面”这一项用什么顶替：默认用本窗口自己；Windows 上拿不到声音时改用整个屏幕再试一次
 let sysVideo = 'frame';
+// 录屏时：{ displayId 录哪块屏幕, audio 要不要同时取电脑声音 }
+let screenPick = null;
 
 function ffmpegPath() {
   try {
@@ -63,7 +70,7 @@ function runFfmpeg(args) {
 // 识别用哪个模型、带哪些热词（专有名词）
 function asrOptions() {
   const st = store.settings();
-  return { engine: st.asrEngine === 'fast' || !hasAccurate(MODELS) ? 'fast' : 'accurate', hotwords: (st.asrHotwords && hotwordsFrom(st.glossary)) || undefined };
+  return { engine: st.asrEngine === 'fast' || !hasAccurate(MODELS) ? 'fast' : 'accurate', hotwords: (st.asrHotwords && glossary.hotwords(st.terms).join(',')) || undefined };
 }
 
 // 录音日志：用的哪个麦克风、每 5 秒的音量、识别出几句。出了“录到了但识别不出来”这类问题时看它。
@@ -87,12 +94,21 @@ function emit(channel, data) {
 /** 当前录音：{ id, writers: {mic, sys}, startedAt, blocker } */
 let rec = null;
 
-function recStart({ tracks, title }) {
+function recStart({ tracks, title, video }) {
   if (rec) throw new Error('已经在录音了');
   const m = store.create({ title: title || '', source: 'record', status: 'recording' });
   const writers = {};
   for (const t of tracks) writers[t] = new WavWriter(store.file(m.id, t + '.wav'));
   rec = { id: m.id, writers, blocker: powerSaveBlocker.start('prevent-app-suspension'), live: null, raw: {}, liveOk: false, liveNames: {} };
+  // 录屏：界面那边把编码好的视频一小段一小段送过来，这里只管往文件后面接。
+  // 先写进 screen.part.*，录完再整理成能拖动进度的正式文件；中途崩溃时已经写下的部分还在。
+  if (video) {
+    const ext = video.ext === 'webm' ? 'webm' : 'mp4';
+    const part = 'screen.part.' + ext;
+    rec.video = { fd: fs.openSync(store.file(m.id, part), 'w'), part, ext, bytes: 0, info: { width: video.width || 0, height: video.height || 0, label: String(video.label || '').slice(0, 80) } };
+    store.patch(m.id, { screen: { part, ext } });
+    writeLog(`开始录屏 ${m.id}：${video.width}×${video.height}，${video.mime}，${video.label || ''}`);
+  }
   for (const t of tracks) rec.raw[t] = [];
   if (store.settings().live) startLive(rec, tracks);
   emit('meetings:changed');
@@ -126,14 +142,23 @@ function startLive(r, tracks) {
     if (ready) warm = null; else dropWarm();
     const child = ready || utilityProcess.fork(path.join(__dirname, 'engine', 'worker.js'), [], { serviceName: '实时转写' });
     r.live = child;
+    // 显示之前整理一下：去掉嗯啊和口吃式的重复，按名词表改回常听错的词（见 engine/tidy.js）。
+    // 只整理发给界面的字；r.raw 里留的是识别模型的原话，结束后的文字稿用的是它。
+    const st = store.settings();
+    const show = liveTidier({ tidy: st.liveTidy !== false, terms: st.terms });
     child.on('message', (msg) => {
       if (rec !== r && msg.type !== 'live:stopped') return;
       if (msg.type === 'live:ready') { r.liveOk = true; writeLog('实时转写就绪'); emit('live', { type: 'ready' }); }
       else if (msg.type === 'live:final') {
         r.liveCount = (r.liveCount || 0) + 1;
         r.raw[msg.track]?.push(msg.raw);
-        const { raw, ...item } = msg;
-        emit('live', item);
+        if (msg.loop) writeLog(`实时转写：${Math.round(msg.start)} 秒处的识别结果原地重复，已${msg.loop === 'redo' ? '换快速模型重听' : '压缩'}`);
+        const { raw, loop, ...item } = msg;
+        item.text = show(item.text);
+        // 整句都是语气词（“嗯。”）：不占一行，只把“正在说”的那半句收掉
+        if (item.text) emit('live', item); else emit('live', { type: 'live:partial', track: msg.track, text: '' });
+      } else if (msg.type === 'live:partial') {
+        emit('live', { ...msg, text: msg.text ? show(msg.text) : '' });
       } else if (msg.type === 'live:voice') {
         store.upsertVoice(msg.name, msg.emb);
         emit('live', { type: 'named', track: msg.track, label: msg.label, name: msg.name });
@@ -157,6 +182,13 @@ function recChunk(track, buf) {
   if (rec.live && !rec.liveBroken) { try { rec.live.postMessage({ type: 'live:chunk', track, pcm: new Int16Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)) }); } catch {} }
 }
 
+function recVideoChunk(buf) {
+  const v = rec?.video;
+  if (!v || v.fd === null) return;
+  try { const b = Buffer.from(buf.buffer || buf, buf.byteOffset || 0, buf.byteLength); fs.writeSync(v.fd, b); v.bytes += b.length; }
+  catch (e) { writeLog('写录屏文件出错：' + e.message); try { fs.closeSync(v.fd); } catch {} v.fd = null; emit('rec:warn', { type: 'video', error: e.message }); }
+}
+
 async function recStop({ discard, title, attendees, fast } = {}) {
   if (!rec) return null;
   const r = rec;
@@ -178,6 +210,7 @@ async function recStop({ discard, title, attendees, fast } = {}) {
   powerSaveBlocker.stop(r.blocker);
   let duration = 0;
   for (const w of Object.values(r.writers)) { w.close(); duration = Math.max(duration, w.seconds); }
+  if (r.video) { if (r.video.fd !== null) { try { fs.closeSync(r.video.fd); } catch {} r.video.fd = null; } writeLog(`录屏文件 ${(r.video.bytes / 1048576).toFixed(1)} MB`); }
   writeLog(`停止录音 ${r.id}：${duration.toFixed(1)} 秒，实时转写出了 ${r.liveCount || 0} 句${discard ? '，已放弃' : ''}`);
   if (discard || duration < 1) {
     store.remove(r.id);
@@ -232,8 +265,11 @@ async function pump() {
   busy = true;
   try {
     if (job.what === 'all' || job.what === 'transcribe') await doTranscribe(job.id, job.raw);
+    if (job.what === 'all' || job.what === 'screen') await doScreen(job.id, job.what === 'screen');
     const s = store.settings();
-    if (job.what === 'summarize' || (job.what !== 'transcribe-only' && s.autoSummarize)) await doSummarize(job.id, job.opts);
+    // 只是重新整理画面、而纪要已经写好了：不动纪要（可能是用户改过的）
+    const keep = job.what === 'screen' && !!store.minutes(job.id);
+    if (job.what === 'summarize' || (job.what !== 'transcribe-only' && s.autoSummarize && !keep)) await doSummarize(job.id, job.opts);
     else store.patch(job.id, { status: 'done' });
   } catch (e) {
     if (store.meta(job.id)) store.patch(job.id, { status: 'error', error: e.message || String(e) });
@@ -275,13 +311,15 @@ async function doTranscribe(id, raw) {
   if (m.importFrom && !fs.existsSync(store.file(id, 'audio.m4a'))) {
     setProgress(id, { stage: 'transcribing', text: '转换音频格式', ratio: 0 });
     await runFfmpeg(['-i', m.importFrom, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'aac', '-b:a', '64k', store.file(id, 'audio.m4a')]);
-    m = store.patch(id, { tracks: [{ file: 'audio.m4a', label: '' }] });
+    // 导入的是视频（比如录屏软件录的会议）：记下原文件的位置，后面从里面抽出一页页的画面。视频本身不复制，太大。
+    const info = await probe(ffmpegPath(), m.importFrom);
+    m = store.patch(id, { tracks: [{ file: 'audio.m4a', label: '' }], ...(info.video ? { screen: { ref: m.importFrom } } : {}) });
   }
 
   const tracks = m.tracks.map((t) => ({ file: store.file(id, t.file), label: t.label, channel: t.channel }));
   const result = await transcribeInWorker(id, tracks, raw);
   store.saveTranscript(id, { segments: result.segments, elapsed: result.elapsed, voices: result.voices || {} });
-  writeLog(`转写完成 ${id}：${result.segments.length} 段，音频 ${Math.round(result.duration || 0)} 秒，用时 ${result.elapsed} 秒`);
+  writeLog(`转写完成 ${id}：${result.segments.length} 段，音频 ${Math.round(result.duration || 0)} 秒，用时 ${result.elapsed} 秒${result.loops ? `，其中 ${result.loops} 段识别结果原地重复，已重听或压缩` : ''}`);
   m = store.patch(id, { duration: result.duration || m.duration, ...recognizeSpeakers(m, result.voices || {}) });
 
   // 录音的 WAV 很大（每小时每路约 115 MB），识别完压成一个 m4a：两路时左声道现场、右声道线上
@@ -301,6 +339,69 @@ async function doTranscribe(id, raw) {
     } catch (e) {
       console.error('压缩录音失败，保留 WAV：', e.message);
     }
+  }
+}
+
+// ---------- 画面：整理录屏 → 抽出每一页 → 认出上面的字 ----------
+/** 这场会议的视频文件在哪（自己录的在会议文件夹里，导入的指向原文件）；没有就返回 null */
+function videoFile(m) {
+  const sc = m?.screen;
+  if (!sc) return null;
+  const f = sc.file ? store.file(m.id, sc.file) : sc.part ? store.file(m.id, sc.part) : sc.ref || null;
+  return f && fs.existsSync(f) ? f : null;
+}
+
+function screenInWorker(id, file, dir) {
+  return new Promise((resolve, reject) => {
+    const child = utilityProcess.fork(path.join(__dirname, 'engine', 'screen-worker.js'), [], { serviceName: '画面处理' });
+    let settled = false;
+    const done = (fn, v) => { if (settled) return; settled = true; child.kill(); fn(v); };
+    child.on('message', (msg) => {
+      if (msg.type === 'progress') {
+        if (msg.stage === 'scan') setProgress(id, { stage: 'screening', text: '找出每一页画面', ratio: msg.total ? 0.5 * Math.min(1, msg.done / msg.total) : -1 });
+        else if (msg.stage === 'extract') setProgress(id, { stage: 'screening', text: `保存 ${msg.total} 页截图`, ratio: 0.55 });
+        else if (msg.stage === 'ocr') setProgress(id, { stage: 'screening', text: `认出画面上的字 ${msg.done + 1}/${msg.total}`, ratio: 0.6 + 0.4 * (msg.done / Math.max(1, msg.total)) });
+      } else if (msg.type === 'done') done(resolve, msg.result);
+      else if (msg.type === 'error') done(reject, new Error(msg.error));
+    });
+    child.on('exit', (code) => done(reject, new Error('画面处理进程意外退出（代码 ' + code + '）')));
+    child.once('spawn', () => child.postMessage({ type: 'screen', file, dir, ffmpeg: ffmpegPath(), modelsDir: MODELS, ocr: store.settings().pageOcr !== false }));
+  });
+}
+
+async function doScreen(id, force) {
+  let m = store.meta(id);
+  if (!m?.screen || (m.screen.done && !force)) return;
+  if (!videoFile(m)) { if (force) throw new Error(m.screen.ref ? '找不到原来的视频文件（可能被移走或删除了）：' + m.screen.ref : '这场会议没有录屏'); return; }
+  m = store.patch(id, { status: 'screening', error: '' });
+  emit('meetings:changed');
+  setProgress(id, { stage: 'screening', text: '整理录屏', ratio: -1 });
+  try {
+    // 录的时候是一小段一小段接起来的，不能拖动进度：原样重新封装一遍（不重新压缩，很快）
+    if (m.screen.part) {
+      const part = store.file(id, m.screen.part); const name = 'screen.' + m.screen.ext; const out = store.file(id, name);
+      try {
+        await runFfmpeg(['-i', part, '-c', 'copy', ...(m.screen.ext === 'mp4' ? ['-movflags', '+faststart'] : []), out]);
+        fs.rmSync(part, { force: true });
+      } catch (e) {
+        writeLog(`整理录屏失败 ${id}，保留原样：${e.message}`);
+        fs.rmSync(out, { force: true }); fs.renameSync(part, out);
+      }
+      m = store.patch(id, { screen: { file: name } });
+    }
+    const file = videoFile(m);
+    const t0 = Date.now();
+    const dir = store.file(id, 'pages');
+    fs.rmSync(dir, { recursive: true, force: true });
+    const r = await screenInWorker(id, file, dir);
+    store.savePages(id, { version: 1, pages: r.pages, width: r.width, height: r.height, ocr: r.ocr });
+    writeLog(`画面处理完成 ${id}：视频 ${r.seconds} 秒，${r.pages.length} 页，${r.ocr ? '已认字' : '没有认字'}，用时 ${((Date.now() - t0) / 1000).toFixed(1)} 秒`);
+    store.patch(id, { screen: { ...store.meta(id).screen, done: true, pages: r.pages.length, width: r.width, height: r.height }, screenError: '' });
+  } catch (e) {
+    // 画面处理不了不影响文字稿和纪要：记下原因，继续往下走
+    writeLog(`画面处理失败 ${id}：${e.message}`);
+    store.patch(id, { screenError: e.message || String(e) });
+    if (force) throw e;
   }
 }
 
@@ -404,7 +505,7 @@ async function doSummarize(id, opts) {
   const s = store.settings();
   const d = new Date(m.createdAt);
   const r = await summarizer.summarize({
-    transcript: text,
+    transcript: text, screen: screenText.forPrompt(store.pages(id)?.pages) || undefined,
     // 导入的录音只知道文件时间，不是开会时间，不能当成会议时间写进纪要
     meta: {
       title: m.titleAuto ? '' : m.title, attendees: m.attendees,
@@ -412,7 +513,7 @@ async function doSummarize(id, opts) {
         ? `开会时间未知（这是导入的录音），时长 ${fmtTime(m.duration)}`
         : `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}，时长 ${fmtTime(m.duration)}`,
     },
-    template: s.template || undefined, glossary: s.glossary || undefined,
+    template: s.template || undefined, glossary: glossary.forPrompt(s.terms) || undefined,
     backends: pick.backends, apis: pick.apis, models: pick.models, mode: pick.mode,
     onProgress: (p) => {
       const t = p.stage === 'drafts' ? `${p.names.join('、')} 各写一份` : p.stage === 'merge' ? `${p.name} 正在合稿` : `${p.name} 正在写纪要`;
@@ -435,6 +536,7 @@ function exportText(id, kind) {
   const d = new Date(m.createdAt);
   const head = `${m.title || '未命名会议'}\n${d.toLocaleString('zh-CN')}　时长 ${fmtTime(m.duration)}\n`;
   if (kind === 'transcript') return head + '\n' + transcriptText(id) + '\n';
+  if (kind === 'pages') return head + '\n' + screenText.forExport(store.pages(id)?.pages) + '\n';
   if (kind === 'both') return store.minutes(id) + '\n\n---\n\n## 文字稿\n\n' + transcriptText(id).split('\n').join('\n\n') + '\n';
   return store.minutes(id) + '\n';
 }
@@ -477,7 +579,7 @@ async function draftFormal(id) {
   const pick = await pickBackends();
   if (!pick.backends.length) throw new Error(pick.local ? '本地模式需要先安装 Ollama 并下载一个模型。' : '没有可用的 AI，请先在设置里勾选或配置。');
   const m = store.meta(id);
-  const prompt = formal.buildFormalPrompt({ minutes: store.minutes(id), transcript: text, title: m.titleAuto ? '' : m.title, glossary: store.settings().glossary || '' });
+  const prompt = formal.buildFormalPrompt({ minutes: store.minutes(id), transcript: text, title: m.titleAuto ? '' : m.title, glossary: glossary.forPrompt(store.settings().terms) });
   const r = await summarizer.askChain({
     prompt, backends: pick.backends, apis: pick.apis, models: pick.models,
     check: (raw) => { const d = formal.parseDraft(raw); if (d.body.length < 30) throw new Error('返回的内容不是纪要正文'); return d; },
@@ -526,6 +628,7 @@ function wireIpc() {
     recording: rec ? rec.id : null,
     platform: process.platform,
     accurateReady: hasAccurate(MODELS),
+    ocrReady: hasOcr(MODELS),
     modelsReady: ['sense-voice/model.int8.onnx', 'sense-voice/tokens.txt', 'silero_vad.onnx', 'speaker-embedding.onnx'].every((f) => fs.existsSync(path.join(MODELS, f))),
   }));
   handle('backends', async () => summarizer.listBackends(await apisWithKeys()));
@@ -565,6 +668,51 @@ function wireIpc() {
     return { reply: String(text).replace(/<think>[\s\S]*?<\/think>/g, '').trim().slice(0, 60), ms: Date.now() - t0 };
   });
 
+  // 名词表：导出成表格文件，或从文件导入（并进现有的，不覆盖）
+  handle('glossary:export', async () => {
+    const terms = store.settings().terms;
+    if (!terms.length) throw new Error('名词表还是空的');
+    const name = '会议纪要-名词表.csv';
+    const r = process.env.MINUTES_EXPORT_DIR
+      ? { filePath: path.join(process.env.MINUTES_EXPORT_DIR, name) }
+      : await dialog.showSaveDialog(win, { defaultPath: path.join(app.getPath('documents'), name), filters: [{ name: '表格文件（Excel、WPS 可以打开）', extensions: ['csv'] }] });
+    if (r.canceled || !r.filePath) return false;
+    fs.writeFileSync(r.filePath, glossary.toCsv(terms));
+    return r.filePath;
+  });
+  // 在输入框里加词：可以一次贴很多个；kind 是这一批的类别
+  handle('glossary:add', (text, kind) => {
+    const incoming = glossary.parseText(text).map((e) => ({ ...e, k: glossary.KINDS.includes(kind) ? kind : '' }));
+    if (!incoming.length) throw new Error('没有看到要加的词');
+    const m = glossary.merge(store.settings().terms, incoming);
+    const s = publicSettings(store.saveSettings({ terms: m.list }));
+    return { read: incoming.length, added: m.added, updated: m.updated, total: s.terms.length, settings: s };
+  });
+  handle('glossary:import', async (file) => {
+    // 自测时可以直接给文件路径，平时一律由用户在窗口里选
+    let files = process.env.MINUTES_EVAL && typeof file === 'string' ? [file] : null;
+    if (!files) {
+      const r = await dialog.showOpenDialog(win, { properties: ['openFile', 'multiSelections'], filters: [{ name: '名词表（表格、文本或 JSON）', extensions: ['csv', 'tsv', 'txt', 'json', 'md'] }] });
+      if (r.canceled) return null;
+      files = r.filePaths;
+    }
+    let list = store.settings().terms; let added = 0; let updated = 0; let read = 0;
+    for (const f of files) {
+      if (fs.statSync(f).size > 2 << 20) throw new Error('这个文件太大了（超过 2 MB），不像是名词表');
+      const buf = fs.readFileSync(f);
+      // Excel 在中文 Windows 上另存的 CSV 常常是 GBK 编码：按 UTF-8 读不通就换 GBK
+      let text;
+      try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch { text = new TextDecoder('gbk').decode(buf); }
+      let incoming;
+      try { incoming = glossary.parseFile(path.basename(f), text); } catch (e) { throw new Error(`读不懂 ${path.basename(f)}：${e.message}`); }
+      read += incoming.length;
+      const m = glossary.merge(list, incoming);
+      list = m.list; added += m.added; updated += m.updated;
+    }
+    const s = publicSettings(store.saveSettings({ terms: list }));
+    return { read, added, updated, total: s.terms.length, settings: s };
+  });
+
   // 声纹库
   handle('voices:list', () => store.voices().map((v) => ({ id: v.id, name: v.name, count: v.count, updatedAt: v.updatedAt })));
   handle('voices:rename', (id, name) => store.renameVoice(id, name));
@@ -595,7 +743,19 @@ function wireIpc() {
     const m = store.meta(id);
     if (!m) return null;
     const audio = ['audio.m4a', 'mic.wav'].map((f) => store.file(id, f)).find((f) => fs.existsSync(f));
-    return { meta: m, transcript: store.transcript(id), minutes: store.minutes(id), audio: audio ? pathToFileURL(audio).href + '?t=' + fs.statSync(audio).mtimeMs : null, stereo: m.tracks?.length === 2 };
+    // 画面：每一页的截图地址、出现时间、认出的字；视频只有整理完才给界面播放
+    const url = (f) => pathToFileURL(f).href + '?t=' + Math.round(fs.statSync(f).mtimeMs);
+    const pg = store.pages(id);
+    const dir = store.file(id, 'pages');
+    const pages = (pg?.pages || []).map((p, i) => {
+      const img = path.join(dir, p.file); const th = path.join(dir, p.thumb || p.file);
+      return { n: i + 1, t: p.t, same: p.same, text: p.text || '', img: fs.existsSync(img) ? url(img) : '', thumb: fs.existsSync(th) ? url(th) : '' };
+    }).filter((p) => p.img);
+    const vf = m.screen?.done || m.screen?.ref ? videoFile(m) : null;
+    return {
+      meta: m, transcript: store.transcript(id), minutes: store.minutes(id), audio: audio ? url(audio) : null, stereo: m.tracks?.length === 2,
+      pages, pagesOcr: !!pg?.ocr, video: vf ? url(vf) : null, videoMissing: !!m.screen?.ref && !vf,
+    };
   });
   handle('meeting:patch', (id, patch) => {
     const allowed = {};
@@ -673,11 +833,13 @@ function wireIpc() {
   handle('meeting:reveal', (id) => { shell.openPath(store.meetingDir(id)); });
   handle('meeting:resummarize', (id, opts) => { enqueue(id, 'summarize', opts || undefined); emit('meetings:changed'); return true; });
   handle('meeting:retranscribe', (id) => { enqueue(id, 'all'); return true; });
+  handle('meeting:rescreen', (id) => { enqueue(id, 'screen'); emit('meetings:changed'); return true; });
+  handle('meeting:openVideo', (id) => { const f = videoFile(store.meta(id)); if (!f) throw new Error('找不到视频文件'); shell.showItemInFolder(f); return true; });
   handle('meeting:copy', (id, kind) => { clipboard.writeText(exportText(id, kind)); return true; });
   handle('meeting:export', async (id, kind) => {
     const m = store.meta(id);
     const ext = kind === 'transcript' ? 'txt' : 'md';
-    const name = (m.title || '会议纪要').replace(/[\\/:*?"<>|]/g, ' ').trim() + (kind === 'transcript' ? '-文字稿' : '') + '.' + ext;
+    const name = (m.title || '会议纪要').replace(/[\\/:*?"<>|]/g, ' ').trim() + (kind === 'transcript' ? '-文字稿' : kind === 'pages' ? '-画面文字' : '') + '.' + ext;
     const r = await dialog.showSaveDialog(win, { defaultPath: path.join(app.getPath('documents'), name) });
     if (r.canceled || !r.filePath) return false;
     fs.writeFileSync(r.filePath, exportText(id, kind));
@@ -720,7 +882,20 @@ function wireIpc() {
   });
 
   handle('rec:start', (opts) => recStart(opts));
-  handle('sys:video', (mode) => { sysVideo = mode === 'screen' ? 'screen' : 'frame'; return true; });
+  handle('sys:video', (mode, pick) => {
+    sysVideo = mode === 'screen' ? 'screen' : 'frame';
+    screenPick = mode === 'record' ? { displayId: pick?.displayId ? String(pick.displayId) : '', audio: !!pick?.audio } : null;
+    return true;
+  });
+  ipcMain.on('rec:video', (_e, buf) => recVideoChunk(buf));
+  // 有几块屏幕（不需要“录屏”权限就能列出来）
+  handle('screen:list', () => {
+    const primary = displays.getPrimaryDisplay().id;
+    return displays.getAllDisplays().map((d, i) => ({
+      id: String(d.id), primary: d.id === primary, label: d.label || '',
+      width: Math.round(d.size.width * d.scaleFactor), height: Math.round(d.size.height * d.scaleFactor), n: i + 1,
+    }));
+  });
   handle('rec:stop', (opts) => recStop(opts));
   ipcMain.on('rec:chunk', (_e, track, buf) => recChunk(track, buf));
   ipcMain.on('log', (_e, line) => writeLog(String(line)));
@@ -756,9 +931,16 @@ app.whenReady().then(() => {
     if (m.status === 'recording') {
       const tracks = ['mic', 'sys'].filter((t) => fs.existsSync(store.file(m.id, t + '.wav')));
       if (!tracks.length) { store.remove(m.id); continue; }
+      // 录屏写到一半的文件：没写进任何内容的就不要了
+      if (m.screen?.part) {
+        const part = store.file(m.id, m.screen.part); let size = 0;
+        try { size = fs.statSync(part).size; } catch {}
+        if (size < 4096) { fs.rmSync(part, { force: true }); store.patch(m.id, { screen: undefined }); }
+      }
       store.patch(m.id, { status: 'queued', tracks: tracks.map((t) => ({ file: t + '.wav', label: tracks.length > 1 ? (t === 'mic' ? '现场' : '线上') : '' })) });
       enqueue(m.id);
     } else if (['queued', 'transcribing'].includes(m.status)) enqueue(m.id);
+    else if (m.status === 'screening') enqueue(m.id, 'screen');
     else if (m.status === 'summarizing') enqueue(m.id, 'summarize');
   }
 
@@ -768,6 +950,18 @@ app.whenReady().then(() => {
   // 只要系统声音，不要画面。画面这一项交回页面自己（不需要“录屏”权限），拿到后页面会立刻停掉它。
   session.defaultSession.setDisplayMediaRequestHandler(async (request, callback) => {
     try {
+      // 录屏：画面真的要用，给选中的那块屏幕
+      if (screenPick) {
+        const pick = screenPick; const audio = pick.audio ? { audio: 'loopback' } : {};
+        // 自测用：拿本窗口自己当“屏幕”，不需要系统的录屏权限
+        if (process.env.MINUTES_SCREEN_SOURCE === 'frame') return callback({ video: request.frame, ...audio });
+        const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } });
+        // 没指定（或指定的那块已经拔掉）就录主屏幕
+        const main = String(displays.getPrimaryDisplay().id);
+        const src = sources.find((x) => x.display_id && x.display_id === pick.displayId) || sources.find((x) => x.display_id === main) || sources[0];
+        if (!src) throw new Error('没有找到可以录的屏幕');
+        return callback({ video: src, ...audio });
+      }
       if (process.env.MINUTES_MAC_AUDIO === 'sck' || sysVideo === 'screen') {
         const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } });
         if (sources.length) return callback({ video: sources[0], audio: 'loopback' });
@@ -775,7 +969,9 @@ app.whenReady().then(() => {
       callback({ video: request.frame, audio: 'loopback' });
     } catch (e) {
       console.error('系统声音采集失败：', e.message);
-      try { callback({ video: request.frame }); } catch {}
+      writeLog('屏幕或电脑声音采集失败：' + e.message);
+      // 录屏拿不到屏幕时不能拿本窗口顶替（会录下一段没用的画面）：直接告诉页面失败
+      try { callback(screenPick ? {} : { video: request.frame }); } catch {}
     }
   });
 

@@ -264,7 +264,7 @@ function buildFormalPrompt({ minutes, transcript, title, glossary }) {
   l.push('（一）……');
   l.push('1.……');
   l.push('');
-  if (glossary) { l.push('专有名词（人名、项目名、术语，材料里的近音词请改成这些写法）：'); l.push(glossary); l.push(''); }
+  if (glossary) { l.push('名词表（人名、单位、产品名、术语的正确写法；括号里是它常被听成的样子。材料里的近音词请改成这些写法，表里有而材料里没出现的词不要写进正文）：'); l.push(glossary); l.push(''); }
   if (minutes) { l.push('===== 详细纪要开始 ====='); l.push(minutes); l.push('===== 详细纪要结束 ====='); l.push(''); }
   l.push('===== 转写稿开始 =====');
   l.push(transcript);

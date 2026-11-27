@@ -405,19 +405,23 @@ const DEFAULT_TEMPLATE = `# {会议主题}
 ## 待确认 / 风险
 - …`;
 
-function buildPrompt({ transcript, meta = {}, template, glossary, extra }) {
+function buildPrompt({ transcript, meta = {}, template, glossary, extra, screen }) {
   const lines = [];
   lines.push('你是一名专业的会议纪要秘书。下面是一场会议的录音转写稿，请据此写一份会议纪要。');
   lines.push('');
   lines.push('要求：');
-  lines.push('1. 只依据转写稿的内容，不要补充稿子里没有的信息。稿子里没提到的栏目写“未提及”，不要猜。');
+  lines.push(screen
+    ? '1. 只依据转写稿和投屏画面的内容，不要补充这两处都没有的信息。没提到的栏目写“未提及”，不要猜。'
+    : '1. 只依据转写稿的内容，不要补充稿子里没有的信息。稿子里没提到的栏目写“未提及”，不要猜。');
   lines.push('2. 转写稿由语音识别生成，可能有同音错字、断句错误；请结合上下文纠正明显的错字，拿不准的词在后面加“（存疑）”。遇到语句不通、看不出原意的地方，不要推断成别的意思，更不要据此编出数字、金额或结论，照原文引用并标“（存疑）”。');
   lines.push('3. 说话人标签（如“说话人1”“现场-2”）是自动区分的，可能有误。能从对话里判断出姓名或角色的就用姓名或角色，判断不出的保留原标签。');
   lines.push('4. 数字、日期、金额、负责人必须和稿子一致，逐项核对。');
   lines.push('5. 待办事项要写清做什么、谁负责、什么时候完成；稿子里没说的那一格写“未明确”。');
   lines.push('6. 用简体中文，语言简洁，去掉口头语和重复。');
   lines.push('7. 直接输出 Markdown 格式的纪要正文，不要加开场白、结束语，也不要用代码块包起来。');
-  if (extra) lines.push('8. ' + extra);
+  let no = 8;
+  if (screen) lines.push(`${no++}. 会议中投屏的画面（幻灯片、表格、文档）已经用文字识别转成文字，按出现时间附在转写稿后面，时间和转写稿里的时间对得上。讲到某一页时，画面上的数字、名称、表格内容可以用来核对和补全转写稿；数字和名称两边不一致时以画面为准，拿不准的标“（存疑）”。画面上的字也可能认错个别字。属于软件界面本身的字（菜单、按钮、窗口标题、任务栏、参会人名单）不要写进纪要。纪要里用到画面内容的地方，在后面标注“（投屏第 N 页）”。`);
+  if (extra) lines.push(`${no++}. ` + extra);
   lines.push('');
   if (meta.title || meta.date || meta.attendees) {
     lines.push('已知信息：');
@@ -426,22 +430,30 @@ function buildPrompt({ transcript, meta = {}, template, glossary, extra }) {
     if (meta.attendees) lines.push('- 参会人：' + meta.attendees);
     lines.push('');
   }
-  if (glossary) { lines.push('专有名词（人名、项目名、术语，识别出的近音词请改成这些写法）：'); lines.push(glossary); lines.push(''); }
+  if (glossary) {
+    lines.push('名词表（人名、单位、产品名、术语的正确写法；括号里是它常被听成的样子）：');
+    lines.push(glossary);
+    lines.push('用法：转写稿里出现这些词的近音写法时，改成名词表里的写法。名词表只用来纠正写法，不是会议内容：稿子里没有出现过（也没有以近音形式出现过）的词，不要写进纪要。人名尤其注意：稿子里的某个称呼如果是名词表里某个人名的近音（例如表里是“邵总”、稿子里是“曹总”），按名词表改成同一个人，不要当成两个人列出来；拿不准是不是同一个人时，保留稿子里的写法并标“（存疑）”。');
+    lines.push('');
+  }
   lines.push('纪要格式：');
   lines.push(template || DEFAULT_TEMPLATE);
   lines.push('');
   lines.push('===== 转写稿开始 =====');
   lines.push(transcript);
   lines.push('===== 转写稿结束 =====');
+  if (screen) { lines.push(''); lines.push('===== 投屏画面开始 ====='); lines.push(screen); lines.push('===== 投屏画面结束 ====='); }
   return lines.join('\n');
 }
 
-function buildMergePrompt({ transcript, drafts, template }) {
+function buildMergePrompt({ transcript, drafts, template, screen }) {
   const lines = [];
   lines.push('你是一名专业的会议纪要秘书。下面有同一场会议的转写稿，以及几位助手各自写的纪要初稿。请对照转写稿，把它们合并成一份终稿。');
   lines.push('');
   lines.push('要求：');
-  lines.push('1. 以转写稿为准。初稿之间有出入的地方，回到转写稿核对；转写稿里找不到依据的内容一律删掉。');
+  lines.push(screen
+    ? '1. 以转写稿和投屏画面为准。初稿之间有出入的地方，回到这两处核对；找不到依据的内容一律删掉。初稿里“（投屏第 N 页）”这样的标注要保留。'
+    : '1. 以转写稿为准。初稿之间有出入的地方，回到转写稿核对；转写稿里找不到依据的内容一律删掉。');
   lines.push('2. 任何一份初稿提到、且转写稿能证实的决议和待办都要保留，不要遗漏。');
   lines.push('3. 数字、日期、金额、负责人逐项核对。');
   lines.push('4. 直接输出 Markdown 格式的纪要正文，不要提到“初稿”，不要加开场白、结束语，也不要用代码块包起来。');
@@ -453,6 +465,7 @@ function buildMergePrompt({ transcript, drafts, template }) {
   lines.push('===== 转写稿开始 =====');
   lines.push(transcript);
   lines.push('===== 转写稿结束 =====');
+  if (screen) { lines.push(''); lines.push('===== 投屏画面开始 ====='); lines.push(screen); lines.push('===== 投屏画面结束 ====='); }
   return lines.join('\n');
 }
 
@@ -480,13 +493,13 @@ function tidy(text) {
  * mode 'merge'：每家各写一份，再由第一家对照原文合成终稿。
  * @returns {Promise<{text:string, by:string, drafts:{by:string,text:string}[], errors:{by:string,error:string}[], elapsed:number}>}
  */
-async function summarize({ transcript, meta, template, glossary, backends, apis = [], models = {}, mode = 'fallback', onProgress, signal }) {
+async function summarize({ transcript, screen, meta, template, glossary, backends, apis = [], models = {}, mode = 'fallback', onProgress, signal }) {
   await pathReady;
   const t0 = Date.now();
   const all = resolveBackends(apis);
   const list = backends.map((id) => all[id]).filter(Boolean);
   if (!list.length) throw new Error('没有可用的纪要生成方式');
-  const prompt = buildPrompt({ transcript, meta, template, glossary });
+  const prompt = buildPrompt({ transcript, meta, template, glossary, screen });
   const errors = [];
   const askOne = async (b, p) => {
     const text = tidy(await b.ask(p, { model: models[b.id], signal }));
@@ -504,7 +517,7 @@ async function summarize({ transcript, meta, template, glossary, backends, apis 
     });
     if (!drafts.length) throw new Error('所有方式都失败了：\n' + errors.map((e) => `${e.by}：${e.error}`).join('\n'));
     if (drafts.length === 1) return { text: drafts[0].text, by: drafts[0].by, drafts, errors, elapsed: (Date.now() - t0) / 1000 };
-    const mergePrompt = buildMergePrompt({ transcript, drafts, template });
+    const mergePrompt = buildMergePrompt({ transcript, drafts, template, screen });
     for (const b of list) {
       if (!drafts.some((d) => d.by === b.name)) continue;
       onProgress?.({ stage: 'merge', name: b.name });

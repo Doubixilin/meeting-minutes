@@ -8,6 +8,7 @@ const { transcribe, isEcho } = require('./transcribe');
 const { modelPaths, createAsr } = require('./asr');
 const voice = require('./voice');
 const { itn } = require('./itn');
+const { fixLoops } = require('./loops');
 
 const port = process.parentPort;
 const SR = 16000;
@@ -111,7 +112,14 @@ async function pump() {
     while (live && live.queue.length) {
       const job = live.queue.shift();
       const t = job.t;
-      const r = await live.asr.decode(job.samples);
+      // 高精度模型卡在一个词上重复时（见 loops.js），这一句换快速模型重听。
+      // 快速模型同时在做“说到一半”的预览，等它手上那次做完再用
+      const r = await fixLoops(await live.asr.decode(job.samples), live.quick === live.asr ? null : async () => {
+        while (live && live.partialBusy) await new Promise((ok) => setTimeout(ok, 20));
+        if (!live) return null;
+        live.partialBusy = true;
+        try { return await live.quick.decode(job.samples); } finally { if (live) live.partialBusy = false; }
+      });
       if (!live) return;
       const text = r.text;
       if (!text) { port.postMessage({ type: 'live:partial', track: t.name, text: '' }); continue; }
@@ -136,6 +144,7 @@ async function pump() {
       port.postMessage({
         type: 'live:final', ...item,
         raw: { start, end, text, tokens: r.tokens, times: r.times.map((x) => start + x) },
+        ...(r.loop ? { loop: r.loop } : {}),
       });
       for (const rid of retract) port.postMessage({ type: 'live:retract', id: rid });
     }

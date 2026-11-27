@@ -15,7 +15,8 @@ const S = {
 
 const BASE_NAMES = { kimi: 'Kimi Code', zcode: 'ZCode', deepseek: 'DeepSeek Harness', codex: 'Codex', claude: 'Claude', opencode: 'opencode', ollama: '本机模型' };
 const BACKEND_NAMES = new Proxy({}, { get: (_t, id) => S.settings.apis?.find((a) => a.id === id)?.name || BASE_NAMES[id] || S.backends.find((b) => b.id === id)?.name || String(id) });
-const STATUS_TEXT = { recording: '录音中', queued: '排队中', transcribing: '转文字中', summarizing: '写纪要中', done: '', error: '出错了' };
+const STATUS_TEXT = { recording: '录音中', queued: '排队中', transcribing: '转文字中', screening: '整理画面中', summarizing: '写纪要中', done: '', error: '出错了' };
+const BUSY = ['queued', 'transcribing', 'screening', 'summarizing'];
 
 // ---------- 小工具 ----------
 function fmtDur(sec) {
@@ -69,6 +70,7 @@ const ICON = {
   copy: '<svg viewBox="0 0 20 20" width="15" height="15"><rect x="6.5" y="6.5" width="10" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M13.5 4.5v-.25c0-.97-.78-1.75-1.75-1.75h-7.5c-.97 0-1.75.78-1.75 1.75v7.5c0 .97.78 1.75 1.75 1.75h.25" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
   redo: '<svg viewBox="0 0 20 20" width="15" height="15"><path d="M16 10a6 6 0 1 1-1.8-4.3M16 3.5v3.2h-3.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   out: '<svg viewBox="0 0 20 20" width="15" height="15"><path d="M10 3v9.5m0 0L6.5 9M10 12.5 13.5 9M3.5 13v2.25c0 .69.56 1.25 1.25 1.25h10.5c.69 0 1.25-.56 1.25-1.25V13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  film: '<svg viewBox="0 0 20 20" width="16" height="16"><rect x="2.5" y="4" width="15" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8.3 7.6v4.8l4-2.4z" fill="currentColor"/></svg>',
   edit: '<svg viewBox="0 0 20 20" width="15" height="15"><path d="M12.5 4.5l3 3M4 16l.7-3.4L13.6 3.7a1.4 1.4 0 0 1 2 0l.7.7a1.4 1.4 0 0 1 0 2L7.4 15.3z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>',
 };
 
@@ -98,7 +100,7 @@ function renderSide() {
     list.innerHTML = groups.map((g) => `<div class="group">${esc(g.key)}</div>` + g.items.map((m) => {
       const p = S.progress[m.id];
       const st = m.status;
-      const busy = ['queued', 'transcribing', 'summarizing'].includes(st);
+      const busy = BUSY.includes(st);
       const sub = st === 'recording' ? '<span class="st rec">录音中</span>'
         : busy ? `<span class="st busy">${esc(p?.text || STATUS_TEXT[st])}</span>`
           : st === 'error' ? '<span class="st err">处理失败</span>'
@@ -177,6 +179,11 @@ function renderHome() {
         <button data-sys="0" class="${s.recordSystem ? '' : 'on'}">${ICON.mic}<span><b>线下会议</b><i>只录麦克风</i></span></button>
         <button data-sys="1" class="${s.recordSystem ? 'on' : ''}">${ICON.screen}<span><b>线上会议</b><i>麦克风 + 电脑里的声音</i></span></button>
       </div>
+      <label class="screen-row ${s.recordScreen ? 'on' : ''}" title="录下屏幕上的画面：别人投屏的幻灯片、表格、文档">
+        <input type="checkbox" id="screen-on" ${s.recordScreen ? 'checked' : ''}><em></em>
+        <span><b>同时录屏</b><i>${s.recordScreen ? '画面存成视频，并抽出每一页、认出上面的字' : '投屏的幻灯片、表格要不来时打开'}</i></span>
+        <span class="screen-pick" id="screen-pick"></span>
+      </label>
       <div class="mic-row" id="mic-row"></div>
       <button class="big-rec" data-act="record"><span class="ring"></span><span class="core"></span></button>
       <div class="big-rec-label">开始录音</div>
@@ -188,6 +195,19 @@ function renderHome() {
   </div>`;
   fillMicRow();
   loadMics().then(fillMicRow);
+  $('#screen-on').addEventListener('change', async (e) => { S.settings = await call('settings:save', { recordScreen: e.target.checked }); renderHome(); });
+  fillScreenPick();
+  if (s.recordScreen) api.call('screen:list').then((list) => { S.screens = list; fillScreenPick(); }).catch(() => {});
+}
+// 接了不止一块屏幕时，选录哪一块
+function fillScreenPick() {
+  const el = $('#screen-pick'); const list = S.screens || [];
+  if (!el) return;
+  if (!S.settings.recordScreen || list.length < 2) { el.innerHTML = ''; return; }
+  const cur = list.find((d) => d.id === S.settings.screenId) || list.find((d) => d.primary) || list[0];
+  el.innerHTML = `<select id="screen-select" title="录哪一块屏幕">${list.map((d) => `<option value="${esc(d.id)}" ${d.id === cur.id ? 'selected' : ''}>${esc((d.label || '').trim() || '屏幕 ' + d.n)}${d.primary ? '（主屏幕）' : ''}</option>`).join('')}</select>`;
+  $('#screen-select').addEventListener('click', (e) => e.preventDefault());
+  $('#screen-select').addEventListener('change', async (e) => { S.settings = await call('settings:save', { screenId: e.target.value }); });
 }
 
 // ---------- 录音页 ----------
@@ -210,8 +230,10 @@ function renderRecording() {
           ${hasSys ? `<div class="meter sys"><span class="m-name">${ICON.screen} 电脑声音</span><span class="m-bar"><i id="lv-sys"></i></span></div>` : ''}
         </div>
         ${hasMic && r.micLabel ? `<div class="rec-dev" title="${esc(r.micLabel)}">正在用的麦克风：${esc(r.micLabel)}</div>` : ''}
+        ${r.screen ? `<div class="rec-dev rec-screen">${ICON.film}<span>正在录屏</span></div>` : ''}
       </div>
     </div>
+    ${r.screenFailed ? `<div class="notice warn">这次没有录上屏幕，录音不受影响。${IS_MAC ? '需要在“系统设置 → 隐私与安全性 → 录屏与系统录音”里允许本应用，然后重新打开。<a data-act="perm-screen">打开系统设置</a>' : '原因：' + esc(r.screenFailed)}</div>` : ''}
     ${r.micFailed ? '<div class="notice warn">这台电脑没有找到麦克风，这次只录电脑里的声音（对方说的话）。要录自己的声音，请接上麦克风或带麦的耳机后重新开始。</div>' : ''}
     ${r.sysFailed ? `<div class="notice warn">没有拿到电脑里的声音，这次只录了麦克风。${IS_MAC ? '需要在“系统设置 → 隐私与安全性 → 录屏与系统录音”里允许本应用，然后重新打开。<a data-act="perm-screen">打开系统设置</a>' : '请确认电脑接着扬声器或耳机，并且在系统的声音设置里选中了它。<a data-act="perm-screen">打开声音设置</a>'}</div>` : ''}
     <div class="live-panel" id="live-panel"></div>
@@ -323,7 +345,7 @@ async function beginRecording() {
     mic = pickMic();
     // 降噪：Windows 上默认开（浏览器内核拿到的是没经过声卡处理的原始声音，底噪大），Mac 上默认关
     denoise = S.settings.micDenoise ?? !IS_MAC;
-    tracks = await recorder.start({ system: !!S.settings.recordSystem, micId: mic.id || undefined, denoise });
+    tracks = await recorder.start({ system: !!S.settings.recordSystem, micId: mic.id || undefined, denoise, screen: S.settings.recordScreen ? { displayId: S.settings.screenId || '' } : undefined });
     clearTimeout(hint);
   } catch (e) {
     clearTimeout(hint);
@@ -334,14 +356,18 @@ async function beginRecording() {
     return;
   }
   let m;
-  try { m = await call('rec:start', { tracks }); }
+  try { m = await call('rec:start', { tracks, video: recorder.video || undefined }); }
   catch { await recorder.stop(); restore(); return; }
-  api.log('开始录音 ' + JSON.stringify({ 从点击到开始毫秒: Math.round(performance.now() - clicked), 其中: recorder.timing, 会议: S.settings.recordSystem ? '线上' : '线下', 选择: mic, 降噪: denoise, 实际: recorder.info, 没录上: recorder.warnings, 实时文字: !!m.live, 可选麦克风: S.mics }));
+  // 文件建好了，才开始写视频
+  let screenOn = false;
+  try { screenOn = recorder.startVideo(); } catch (e) { recorder.screenError = e.message; api.log('录屏启动失败：' + e.message); }
+  api.log('开始录音 ' + JSON.stringify({ 从点击到开始毫秒: Math.round(performance.now() - clicked), 其中: recorder.timing, 会议: S.settings.recordSystem ? '线上' : '线下', 录屏: S.settings.recordScreen ? (screenOn ? recorder.video : '没录上：' + (recorder.screenError || '')) : '关', 选择: mic, 降噪: denoise, 实际: recorder.info, 没录上: recorder.warnings, 实时文字: !!m.live, 可选麦克风: S.mics }));
   recorder.onStats = (name, st) => api.log('音量 ' + (name === 'mic' ? '麦克风' : '电脑声音') + ' ' + JSON.stringify(st));
   const micLabel = String(recorder.info.mic?.label || '').replace(/^[^-]{1,20} - /, '');
-  const r = { recorder, id: m.id, tracks, micLabel, live: !!m.live, liveReady: false, liveError: '', lines: [], partial: {}, sysFailed: recorder.warnings.includes('sys'), micFailed: recorder.warnings.includes('mic'), hist: [], cur: { mic: 0, sys: 0 }, title: '', attendees: '' };
+  const r = { recorder, id: m.id, tracks, micLabel, live: !!m.live, liveReady: false, liveError: '', lines: [], partial: {}, sysFailed: recorder.warnings.includes('sys'), micFailed: recorder.warnings.includes('mic'), screen: screenOn ? recorder.video : null, screenFailed: S.settings.recordScreen && !screenOn ? (recorder.screenError || '没有拿到屏幕画面') : '', hist: [], cur: { mic: 0, sys: 0 }, title: '', attendees: '' };
   recorder.onLevel = (name, peak) => { r.cur[name] = Math.max(r.cur[name], peak); };
   recorder.onTrackEnded = (name) => { if (name === 'sys') toast('电脑声音的采集中断了，麦克风仍在录', 'err'); };
+  recorder.onScreenEnded = () => { toast('录屏中断了（屏幕被断开或系统停止了共享），录音仍在继续', 'err'); api.log('录屏中断'); };
   r.timer = setInterval(() => {
     if (!recorder.paused) { r.hist.push({ mic: r.cur.mic, sys: r.cur.sys }); if (r.hist.length > 400) r.hist.shift(); }
     const lm = $('#lv-mic'); if (lm) lm.style.width = Math.round(Math.min(1, Math.pow(r.cur.mic, 0.5)) * 100) + '%';
@@ -401,7 +427,7 @@ function speakerName(raw) { return S.cur.meta.speakerNames?.[raw] || raw; }
 function renderMeeting() {
   const c = S.cur; const m = c.meta;
   const p = S.progress[m.id];
-  const busy = ['queued', 'transcribing', 'summarizing'].includes(m.status);
+  const busy = BUSY.includes(m.status);
   const segs = c.transcript?.segments || [];
   const keep = { title: document.activeElement?.id === 'm-title', att: document.activeElement?.id === 'm-att' };
   const scroll = $('.m-body')?.scrollTop || 0;
@@ -426,16 +452,17 @@ function renderMeeting() {
       <div class="tabs">
         <button class="${S.tab === 'minutes' ? 'on' : ''}" data-tab="minutes">纪要</button>
         <button class="${S.tab === 'transcript' ? 'on' : ''}" data-tab="transcript">文字稿${segs.length ? `<i>${segs.length}</i>` : ''}</button>
+        ${m.screen ? `<button class="${S.tab === 'pages' ? 'on' : ''}" data-tab="pages">画面${c.pages.length ? `<i>${c.pages.length}</i>` : ''}</button>` : ''}
       </div>
     </div>
     <div class="m-body">
       ${busy ? `<div class="progress-card" id="pcard">
-          <div class="pc-top"><span class="spinner"></span><b id="pc-stage">${m.status === 'summarizing' ? '正在写纪要' : m.status === 'queued' ? '排队中' : '正在转文字'}</b><span id="pc-text">${esc(p?.text || '')}</span></div>
+          <div class="pc-top"><span class="spinner"></span><b id="pc-stage">${m.status === 'summarizing' ? '正在写纪要' : m.status === 'queued' ? '排队中' : m.status === 'screening' ? '正在整理画面' : '正在转文字'}</b><span id="pc-text">${esc(p?.text || '')}</span></div>
           <div class="pc-bar"><i id="pc-fill" class="${!p || p.ratio < 0 ? 'indet' : ''}" style="width:${p && p.ratio >= 0 ? Math.round(p.ratio * 100) : 100}%"></i></div>
         </div>` : ''}
       ${m.status === 'error' ? `<div class="notice err"><b>处理失败</b><pre>${esc(m.error || '')}</pre><div><button class="btn sm" data-act="${segs.length ? 'resum-now' : 'retrans'}">重试</button></div></div>` : ''}
       ${m.status === 'done' && m.error ? `<div class="notice warn">${esc(m.error)}</div>` : ''}
-      <div id="tab-body">${S.tab === 'minutes' ? minutesHtml() : transcriptHtml()}</div>
+      <div id="tab-body">${S.tab === 'minutes' ? minutesHtml() : S.tab === 'pages' && m.screen ? pagesHtml() : transcriptHtml()}</div>
     </div>
     ${c.audio ? `<div class="player" id="player">
       <button class="p-btn" id="p-play">${ICON.play}</button>
@@ -452,6 +479,7 @@ function renderMeeting() {
   $('#m-att').addEventListener('change', (e) => patchMeta({ attendees: e.target.value.trim() }));
   for (const el of [$('#m-title'), $('#m-att')]) el.addEventListener('keydown', (e) => { if (e.key === 'Enter') e.target.blur(); });
   setupPlayer();
+  setupVideo();
 }
 
 async function patchMeta(patch) {
@@ -467,7 +495,7 @@ function minutesHtml() {
       <div class="edit-actions"><button class="btn sm" data-act="edit-cancel">取消</button><button class="btn sm primary" data-act="edit-save">保存</button></div></div>`;
   }
   if (!c.minutes) {
-    if (['queued', 'transcribing', 'summarizing'].includes(m.status)) return '<div class="empty">纪要写好后会出现在这里。可以先去“文字稿”看看。</div>';
+    if (BUSY.includes(m.status)) return '<div class="empty">纪要写好后会出现在这里。可以先去“文字稿”看看。</div>';
     const has = (c.transcript?.segments || []).length;
     return `<div class="empty">${has ? '还没有生成纪要。<br><button class="btn primary" data-act="resum-now" style="margin-top:14px">生成纪要</button>' : '这段录音里没有识别到人声。'}</div>`;
   }
@@ -499,14 +527,81 @@ function transcriptHtml() {
   const legend = order.length > 1 || S.cur.meta.speakerNames?.[order[0]]
     ? `<div class="legend"><span class="legend-tip">点名字改成真实姓名，改过的人以后会自动认出：</span>${order.map((sp) => chipHtml(sp, order)).join('')}${Object.keys(S.cur.meta.speakerAuto || {}).length ? '<span class="legend-auto">带 ✓ 的是按声音自动认出的，认错了点一下改</span>' : ''}</div>`
     : '';
-  return legend + `<div class="paper segs">${segs.map((s, i) => `
+  const pages = S.cur.pages || [];
+  return legend + `<div class="paper segs">${segs.map((s, i) => `${marksAt(pages, segs, i)}
     <div class="seg-row" data-i="${i}" data-start="${s.start}" data-end="${s.end}">
       <button class="seg-time" data-seek="${s.start}">${fmtDur(s.start)}</button>
       <div class="seg-main">
         ${chipHtml(s.speaker, order)}
         <p>${textHtml(s)}</p>
       </div>
+    </div>`).join('')}${marksAt(pages, segs, segs.length)}</div>`;
+}
+// 第 i 段话前面该放哪几页的标记：这一页出现时，前一段话已经说完（或说了一大半）
+function marksAt(pages, segs, i) {
+  const after = i === 0 ? -Infinity : (segs[i - 1].start + segs[i - 1].end) / 2;
+  const before = i >= segs.length ? Infinity : (segs[i].start + segs[i].end) / 2;
+  return pages.filter((p) => p.t > after && p.t <= before).map((p) => `<button class="page-mark" data-page="${p.n}" title="看这一页画面"><img src="${p.thumb}" alt="" loading="lazy"><span><b>画面第 ${p.n} 页</b><i>${fmtDur(p.t)} 出现${p.same !== undefined ? ' · 翻回第 ' + (p.same + 1) + ' 页' : ''}</i></span></button>`).join('');
+}
+
+// ---------- 画面：录屏里抽出的每一页 ----------
+function pagesHtml() {
+  const c = S.cur; const m = c.meta; const pages = c.pages || [];
+  const waiting = ['queued', 'transcribing', 'screening'].includes(m.status) && !m.screen?.done;
+  const video = c.video ? `<div class="video-card"><video id="m-video" src="${c.video}" muted playsinline preload="metadata"></video><div class="video-tip">画面跟着下面的播放条走；点一页可以跳到它出现的时候</div></div>`
+    : c.videoMissing ? `<div class="notice warn">原来的视频文件找不到了（可能被移走或删除了），截图和文字都还在。<br><span class="mono">${esc(m.screen.ref || '')}</span></div>` : '';
+  if (!pages.length) {
+    if (waiting) return video + '<div class="empty">正在整理画面，每一页的截图和文字稍后出现在这里。</div>';
+    if (m.screenError) return video + `<div class="notice err"><b>画面没有整理成功</b><pre>${esc(m.screenError)}</pre><div><button class="btn sm" data-act="rescreen">重试</button></div></div>`;
+    return video + '<div class="empty">这段录屏里没有找到可以单独成页的画面。</div>';
+  }
+  const tip = !c.pagesOcr ? `<div class="notice warn">文字识别的模型还没有下载，这里只有截图。在项目目录运行 <code>npm run models</code> 后，点右上角“更多 → 重新整理画面”。</div>` : '';
+  return video + tip + `<div class="pages">${pages.map((p) => `
+    <div class="page-card" data-page-row="${p.n}" data-t="${p.t}">
+      <button class="page-shot" data-page="${p.n}" title="点开看大图"><img src="${p.thumb}" alt="第 ${p.n} 页" loading="lazy"></button>
+      <div class="page-main">
+        <div class="page-head"><b>第 ${p.n} 页</b><button class="seg-time" data-seek="${p.t}" title="从这里开始播放">${fmtDur(p.t)}</button>${p.same !== undefined ? `<span class="page-same">翻回第 ${p.same + 1} 页</span>` : ''}</div>
+        ${p.same !== undefined ? '' : p.text ? `<pre class="page-text">${esc(p.text)}</pre>` : `<div class="page-none">${c.pagesOcr ? '这一页没有认出文字，可能是图片或图表' : ''}</div>`}
+      </div>
     </div>`).join('')}</div>`;
+}
+// 点开一页看大图，旁边是认出的字
+function openPage(n) {
+  const pages = S.cur?.pages || []; const p = pages.find((x) => x.n === n);
+  if (!p) return;
+  const src = p.same !== undefined ? pages[p.same] : p;
+  modal(`
+    <div class="pv-head"><h2>第 ${p.n} 页<span>${fmtDur(p.t)} 出现${p.same !== undefined ? ' · 翻回第 ' + (p.same + 1) + ' 页' : ''}</span></h2>
+      <div class="pv-nav"><button class="btn sm" id="pv-prev" ${n <= 1 ? 'disabled' : ''}>上一页</button><button class="btn sm" id="pv-next" ${n >= pages.length ? 'disabled' : ''}>下一页</button><button class="btn sm" id="pv-play">从这里播放</button><button class="btn sm" data-close>关闭</button></div></div>
+    <div class="pv-body"><div class="pv-img"><img src="${p.img}" alt=""></div>${src?.text ? `<pre class="pv-text">${esc(src.text)}</pre>` : ''}</div>`, 'page-view');
+  $('#pv-prev').addEventListener('click', () => openPage(n - 1));
+  $('#pv-next').addEventListener('click', () => openPage(n + 1));
+  $('#pv-play').addEventListener('click', () => { closeModal(); seekTo(p.t + 0.2); });
+}
+// 视频没有自己的播放条：跟着下面的录音走
+function setupVideo() {
+  const v = $('#m-video');
+  if (!v) return;
+  v.addEventListener('click', () => $('#p-play')?.click());
+  v.addEventListener('loadedmetadata', () => syncVideo(true));
+  syncVideo(true);
+}
+function syncVideo(force) {
+  const v = $('#m-video');
+  if (!v || !audio) return;
+  if (v.playbackRate !== audio.playbackRate) v.playbackRate = audio.playbackRate;
+  if (force || Math.abs(v.currentTime - audio.currentTime) > 0.35) { try { v.currentTime = audio.currentTime; } catch {} }
+  if (audio.paused !== v.paused) { if (audio.paused) v.pause(); else v.play().catch(() => {}); }
+}
+let lastPage = -1;
+function highlightPage(t) {
+  if (S.tab !== 'pages') return;
+  const rows = $$('.page-card');
+  let k = -1;
+  for (let i = 0; i < rows.length; i++) { if (Number(rows[i].dataset.t) <= t + 0.05) k = i; else break; }
+  if (k === lastPage) return;
+  rows.forEach((r, i) => r.classList.toggle('now', i === k));
+  lastPage = k;
 }
 
 // ---------- 播放器 ----------
@@ -539,14 +634,16 @@ function setupPlayer() {
     const pct = (audio.currentTime / Math.max(1, Number(seek.max))) * 100;
     seek.style.setProperty('--p', pct + '%');
     highlight(audio.currentTime);
+    highlightPage(audio.currentTime);
+    syncVideo();
   };
   audio.ontimeupdate = sync; audio.onplay = sync; audio.onpause = sync; audio.onended = sync;
   audio.onloadedmetadata = () => { if (isFinite(audio.duration)) { seek.max = audio.duration; $('#p-total').textContent = fmtDur(audio.duration); } };
   play.onclick = () => { if (audioCtx?.state === 'suspended') audioCtx.resume(); if (audio.paused) audio.play(); else audio.pause(); };
-  seek.oninput = () => { audio.currentTime = Number(seek.value); sync(); };
+  seek.oninput = () => { audio.currentTime = Number(seek.value); sync(); syncVideo(true); };
   const speeds = [1, 1.25, 1.5, 2];
   speed.textContent = audio.playbackRate + '×';
-  speed.onclick = () => { audio.playbackRate = speeds[(speeds.indexOf(audio.playbackRate) + 1) % speeds.length]; speed.textContent = audio.playbackRate + '×'; };
+  speed.onclick = () => { audio.playbackRate = speeds[(speeds.indexOf(audio.playbackRate) + 1) % speeds.length]; speed.textContent = audio.playbackRate + '×'; syncVideo(); };
   sync();
 }
 let lastHi = -1; let lastCl = null;
@@ -569,6 +666,7 @@ function seekTo(t) {
   if (audioCtx?.state === 'suspended') audioCtx.resume();
   audio.currentTime = Math.max(0, t - 0.2);
   audio.play();
+  syncVideo(true);
 }
 
 // ---------- 弹层 ----------
@@ -683,7 +781,9 @@ const API_PRESETS = [
   { name: '本机 Ollama', baseUrl: 'http://127.0.0.1:11434/v1', hint: '例如 qwen3:14b', local: true },
 ];
 
-async function openSettings(scrollTo) {
+const TERM_KINDS = ['人名', '单位', '产品', '术语', '其他'];
+const MAX_HOT = 8; // 最多几个重点词（和 src/engine/glossary.js 里的一致）
+async function openSettings(scrollTo, pane) {
   S.backends = await call('backends');
   let perm = { mic: 'granted', screen: 'granted' };
   try { perm = await api.call('perm:status'); } catch {}
@@ -709,7 +809,31 @@ async function openSettings(scrollTo) {
     ? voices.map((v) => `<div class="be-row" data-voice="${v.id}"><b>${esc(v.name)}</b><span class="be-st">听过 ${v.count} 次</span><span class="be-move"><button class="wide" data-voice-rename="${v.id}">改名</button><button class="wide danger" data-voice-del="${v.id}">忘掉</button></span></div>`).join('')
     : '<p class="muted small">还没有记住任何人。开完一场会后，在文字稿里点说话人的名字改成真实姓名，这里就会多一个人。</p>';
   modal(`
-    <h2>设置</h2>
+    <div class="set-head">
+      <h2>设置</h2>
+      <div class="set-tabs" id="set-tabs">
+        <button data-pane="general" class="${pane === 'terms' ? '' : 'on'}">常规</button>
+        <button data-pane="terms" class="${pane === 'terms' ? 'on' : ''}">名词表<i id="terms-count">${(s.terms || []).length}</i></button>
+      </div>
+    </div>
+    <div class="set-pane terms-pane ${pane === 'terms' ? '' : 'hide'}" data-pane="terms">
+      <p class="muted small">人名、单位、产品名、行业术语的正确写法。写纪要时 AI 会把听成近音字的词改回来；知道它常被听成什么，填上会更准。一次加很多个时用顿号、逗号或换行分开。</p>
+      <div class="terms-add">
+        <textarea id="term-new" class="field" rows="1" spellcheck="false" placeholder="输入名词，按回车添加；可以一次贴很多个"></textarea>
+        <select id="term-new-kind" class="field" title="这一批词的类别"><option value="">类别（可不选）</option>${TERM_KINDS.map((k) => `<option>${k}</option>`).join('')}</select>
+        <button class="btn primary" id="term-add">添加</button>
+      </div>
+      <div class="terms-bar">
+        <input id="term-find" class="field" spellcheck="false" placeholder="查找">
+        <div class="terms-kinds" id="term-kinds"></div>
+        <button class="btn sm" id="terms-import" title="从表格（CSV）、文本或 JSON 文件导入，并进现有的名词表">导入</button>
+        <button class="btn sm" id="terms-export" title="导出成表格文件，Excel 和 WPS 可以打开">导出</button>
+      </div>
+      <div class="terms-head"><span></span><span>名词</span><span>类别</span><span>常被听成</span><span></span></div>
+      <div class="terms-list set-scroll" id="terms-list"></div>
+      <p class="muted small terms-foot">★ 是重点词：在“常规”里打开“识别时参考名词表”后，标了 ★ 的词（最多 ${MAX_HOT} 个）会直接告诉识别模型。其余的词只在写纪要时用。</p>
+    </div>
+    <div class="set-pane ${pane === 'terms' ? 'hide' : ''}" data-pane="general">
     <div class="set-scroll">
       <section>
         <h3>纪要怎么写</h3>
@@ -737,11 +861,12 @@ async function openSettings(scrollTo) {
           <button data-asr="accurate" class="${s.asrEngine !== 'fast' && S.accurateReady ? 'on' : ''}" ${S.accurateReady ? '' : 'disabled'}><span><b>高精度</b><i>${S.accurateReady ? '专业词、数字更准；一小时的会约 6 分钟' : '模型还没有下载'}</i></span></button>
           <button data-asr="fast" class="${s.asrEngine === 'fast' || !S.accurateReady ? 'on' : ''}"><span><b>快速</b><i>一小时的会约 1 分半，专业词容易听错</i></span></button>
         </div>
-        <label class="switch-row"><span><b>识别时参考专有名词（实验性）</b><i>高精度模式下，把下面“专有名词”里的词告诉识别模型。能把指定的词听对，但实测有时会让同一句里的数字丢失，默认关闭。</i></span><input type="checkbox" id="set-hot" ${s.asrHotwords ? 'checked' : ''}><em></em></label>
+        <label class="switch-row"><span><b>识别时参考名词表（实验性）</b><i>高精度模式下，把名词表里标了 ★ 的词（最多 ${MAX_HOT} 个）告诉识别模型，这几个词会听得更准。词给多了会挤占模型的容量，整句整句地丢字，所以只给这几个；有时也会让同一句里的数字丢失。默认关闭。</i></span><input type="checkbox" id="set-hot" ${s.asrHotwords ? 'checked' : ''}><em></em></label>
       </section>
       <section>
         <h3>录音</h3>
         <label class="switch-row"><span><b>录音时实时显示文字</b><i>每说完一句出一行。会多占一些 CPU；关掉后只在结束时转写。</i></span><input type="checkbox" id="set-live" ${s.live ? 'checked' : ''}><em></em></label>
+        <label class="switch-row"><span><b>实时文字去掉口语词</b><i>不显示“嗯、呃、啊”和“这个这个”这类重复，并按名词表里的“常被听成”把听错的词改回来。只影响录音时看到的字，结束后的文字稿仍是原话。</i></span><input type="checkbox" id="set-live-tidy" ${s.liveTidy !== false ? 'checked' : ''}><em></em></label>
         <label class="switch-row"><span><b>麦克风降噪</b><i>压低风扇、电流这类一直都在的底噪。笔记本自带的麦克风建议打开；要录清远处轻声说话的人时可以关掉试试。</i></span><input type="checkbox" id="set-denoise" ${(s.micDenoise ?? !IS_MAC) ? 'checked' : ''}><em></em></label>
         <label class="switch-row"><span><b>按声音自动认人</b><i>用下面“认识的人”给说话人自动标上名字。认错了随时可以改。</i></span><input type="checkbox" id="set-voice" ${s.autoVoice ? 'checked' : ''}><em></em></label>
       </section>
@@ -750,9 +875,8 @@ async function openSettings(scrollTo) {
         <div id="voice-list">${voiceRows()}</div>
       </section>
       <section>
-        <h3>专有名词</h3>
-        <p class="muted small">人名、项目名、行业术语，用顿号或换行分开。写纪要时会把听错的近音词改成这些写法。</p>
-        <textarea id="set-glossary" rows="3" spellcheck="false" placeholder="例如：蓝鲸平台、王总、结算中心">${esc(s.glossary || '')}</textarea>
+        <h3>名词表</h3>
+        <div class="perm-row"><span>人名、单位、产品名、行业术语的正确写法，写纪要时用来纠正听错的词。<span id="terms-brief">现在有 ${(s.terms || []).length} 个。</span></span><button class="btn sm" id="set-goto-terms">打开名词表</button></div>
       </section>
       <section>
         <h3>纪要格式</h3>
@@ -768,6 +892,7 @@ async function openSettings(scrollTo) {
         <h3>数据</h3>
         <div class="perm-row"><span>录音、文字稿、纪要和声纹都只保存在这台电脑上。</span><button class="btn sm" id="set-open-data">打开数据文件夹</button></div>
       </section>
+    </div>
     </div>
     <div class="modal-actions"><button class="btn primary" data-close>完成</button></div>`, 'settings');
 
@@ -813,9 +938,83 @@ async function openSettings(scrollTo) {
   $('#set-merge', root).addEventListener('change', (e) => save({ merge: e.target.checked }));
   $('#set-auto', root).addEventListener('change', (e) => save({ autoSummarize: e.target.checked }));
   $('#set-live', root).addEventListener('change', (e) => save({ live: e.target.checked }));
+  $('#set-live-tidy', root).addEventListener('change', (e) => save({ liveTidy: e.target.checked }));
   $('#set-voice', root).addEventListener('change', (e) => save({ autoVoice: e.target.checked }));
   $('#set-denoise', root).addEventListener('change', (e) => save({ micDenoise: e.target.checked }));
-  $('#set-glossary', root).addEventListener('change', (e) => save({ glossary: e.target.value.trim() }));
+  // 页签
+  const showPane = (name) => {
+    $$('#set-tabs button', root).forEach((b) => b.classList.toggle('on', b.dataset.pane === name));
+    $$('.set-pane', root).forEach((p) => p.classList.toggle('hide', p.dataset.pane !== name));
+    if (name === 'terms') $('#term-new', root).focus();
+  };
+  $$('#set-tabs button', root).forEach((b) => b.addEventListener('click', () => showPane(b.dataset.pane)));
+  $('#set-goto-terms', root).addEventListener('click', () => showPane('terms'));
+
+  // ---------- 名词表 ----------
+  let terms = (S.settings.terms || []).map((e) => ({ ...e }));
+  let kindFilter = null; // null 全部；'' 没分类的
+  const tl = $('#terms-list', root);
+  const drawTerms = () => {
+    const q = $('#term-find', root).value.trim().toLowerCase();
+    const count = (k) => terms.filter((e) => (e.k || '') === k).length;
+    $('#term-kinds', root).innerHTML = [[null, '全部', terms.length], ...TERM_KINDS.map((k) => [k, k, count(k)]), ['', '没分类', count('')]]
+      .filter(([k, , n]) => k === null || n > 0)
+      .map(([k, label, n]) => `<button class="${kindFilter === k ? 'on' : ''}" data-kind="${k === null ? '*' : esc(k)}">${label}<i>${n}</i></button>`).join('');
+    $('#terms-count', root).textContent = terms.length;
+    const brief = $('#terms-brief', root); if (brief) brief.textContent = `现在有 ${terms.length} 个。`;
+    const rows = terms.map((e, i) => ({ e, i })).filter(({ e }) => (kindFilter === null || (e.k || '') === kindFilter) && (!q || e.t.toLowerCase().includes(q) || (e.a || '').toLowerCase().includes(q)));
+    if (!terms.length) { tl.innerHTML = '<div class="terms-empty">还没有名词。<br>在上面输入，或者点“导入”从文件里读一批。<br><span>例如：王总、结算中心、蓝鲸平台。也可以写成“基站：鸡蛋、机上”，冒号后面是它常被听成的样子。</span></div>'; return; }
+    if (!rows.length) { tl.innerHTML = '<div class="terms-empty">没有找到符合的名词。</div>'; return; }
+    tl.innerHTML = rows.map(({ e, i }) => `<div class="term-row" data-i="${i}">
+      <button class="term-hot ${e.hot ? 'on' : ''}" data-term-hot title="${e.hot ? '重点词（再点一下取消）' : '设为重点词：识别时直接告诉模型'}">★</button>
+      <input class="term-name" data-term-f="t" value="${esc(e.t)}" spellcheck="false" maxlength="30">
+      <select data-term-f="k"><option value="">—</option>${TERM_KINDS.map((k) => `<option ${e.k === k ? 'selected' : ''}>${k}</option>`).join('')}</select>
+      <input class="term-alias" data-term-f="a" value="${esc(e.a || '')}" spellcheck="false" placeholder="比如听成了什么，用顿号分开">
+      <button class="term-x" data-term-x title="把这个词从名词表里去掉">×</button>
+    </div>`).join('');
+  };
+  const saveTerms = async () => { await save({ terms }); terms = (S.settings.terms || []).map((e) => ({ ...e })); drawTerms(); };
+  const took = (r, verb) => {
+    S.settings = r.settings; terms = r.settings.terms.map((e) => ({ ...e })); drawTerms();
+    toast(r.added || r.updated ? `${verb}：新增 ${r.added} 个${r.updated ? '，补充了 ' + r.updated + ' 个已有的' : ''}，现在共 ${r.total} 个` : (r.read ? '这些词名词表里都已经有了' : '文件里没有读到名词'));
+  };
+  const addTerms = async () => {
+    const input = $('#term-new', root); const text = input.value.trim();
+    if (!text) { input.focus(); return; }
+    try { took(await call('glossary:add', text, $('#term-new-kind', root).value), '已添加'); } catch { return; }
+    input.value = ''; fitNew(); input.focus(); tl.scrollTop = tl.scrollHeight;
+  };
+  // 贴进来好几行时把输入框撑高一点（最多 5 行），看得见贴了什么
+  const fitNew = () => { const el = $('#term-new', root); el.rows = Math.max(1, Math.min(5, el.value.split('\n').length)); };
+  $('#term-add', root).addEventListener('click', addTerms);
+  $('#term-new', root).addEventListener('input', fitNew);
+  // 回车添加；要自己换行就按 Shift + 回车
+  $('#term-new', root).addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); addTerms(); } });
+  $('#term-find', root).addEventListener('input', drawTerms);
+  $('#term-kinds', root).addEventListener('click', (e) => { const b = e.target.closest('button'); if (!b) return; kindFilter = b.dataset.kind === '*' ? null : b.dataset.kind; drawTerms(); });
+  tl.addEventListener('change', (e) => {
+    const row = e.target.closest('.term-row'); const f = e.target.dataset.termF;
+    if (!row || !f) return;
+    const item = terms[Number(row.dataset.i)]; const v = e.target.value.trim();
+    if (f === 't') {
+      if (!v) { e.target.value = item.t; return; } // 名词不能改成空的，要去掉请点右边的 ×
+      if (terms.some((x) => x !== item && x.t === v)) { toast(`“${v}”已经在名词表里了`, 'err'); e.target.value = item.t; return; }
+    }
+    item[f] = v; saveTerms();
+  });
+  tl.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.tagName === 'INPUT') e.target.blur(); });
+  tl.addEventListener('click', (e) => {
+    const row = e.target.closest('.term-row'); if (!row) return;
+    const i = Number(row.dataset.i);
+    if (e.target.closest('[data-term-x]')) { terms.splice(i, 1); saveTerms(); return; }
+    if (e.target.closest('[data-term-hot]')) {
+      if (!terms[i].hot && terms.filter((x) => x.hot).length >= MAX_HOT) { toast(`重点词最多 ${MAX_HOT} 个：给识别模型的词多了，反而会整句丢字`, 'err'); return; }
+      terms[i].hot = !terms[i].hot; saveTerms();
+    }
+  });
+  $('#terms-import', root).addEventListener('click', async () => { let r; try { r = await call('glossary:import'); } catch { return; } if (r) took(r, '已导入'); });
+  $('#terms-export', root).addEventListener('click', async () => { let f; try { f = await call('glossary:export'); } catch { return; } if (f) toast('名词表已导出'); });
+  drawTerms();
   $('#set-template', root).addEventListener('change', (e) => save({ template: e.target.value.trim() }));
   const lm = $('#set-local-model', root);
   if (lm) { lm.addEventListener('change', () => save({ localModel: lm.value })); if (!s.localModel && lm.value) save({ localModel: lm.value }); }
@@ -1042,7 +1241,7 @@ function render() {
 
 async function refresh() {
   const st = await call('state');
-  S.meetings = st.meetings; S.settings = st.settings; S.progress = st.progress; S.modelsReady = st.modelsReady; S.accurateReady = st.accurateReady;
+  S.meetings = st.meetings; S.settings = st.settings; S.progress = st.progress; S.modelsReady = st.modelsReady; S.accurateReady = st.accurateReady; S.ocrReady = st.ocrReady;
   if (S.view === 'meeting' && S.id) await loadMeeting(S.id);
   render();
 }
@@ -1051,7 +1250,7 @@ async function openMeeting(id) {
   S.id = id; S.view = 'meeting'; S.editing = false;
   await loadMeeting(id);
   if (S.cur) S.tab = S.cur.minutes ? 'minutes' : 'transcript';
-  lastHi = -1;
+  lastHi = -1; lastPage = -1;
   render();
 }
 
@@ -1059,7 +1258,9 @@ document.addEventListener('click', async (e) => {
   const item = e.target.closest('.item');
   if (item) return openMeeting(item.dataset.id);
   const tab = e.target.closest('[data-tab]');
-  if (tab) { S.tab = tab.dataset.tab; S.editing = false; lastHi = -1; return render(); }
+  if (tab) { S.tab = tab.dataset.tab; S.editing = false; lastHi = -1; lastPage = -1; return render(); }
+  const pg = e.target.closest('[data-page]');
+  if (pg) return openPage(Number(pg.dataset.page));
   const lv = e.target.closest('[data-live-label]');
   if (lv) return renameLive(lv.dataset.liveTrack, lv.dataset.liveLabel, lv.dataset.liveName);
   const sp = e.target.closest('[data-speaker]');
@@ -1081,14 +1282,19 @@ document.addEventListener('click', async (e) => {
   if (a === 'import') { const made = await call('import:pick'); if (made.length) { await refresh(); openMeeting(made[0].id); } return; }
   if (a === 'settings') return openSettings();
   if (a === 'perm-screen') return call('perm:open', 'screen');
-  if (a === 'copy') { await call('meeting:copy', S.id, S.tab === 'minutes' && S.cur.minutes ? 'minutes' : 'transcript'); return toast(S.tab === 'minutes' && S.cur.minutes ? '纪要已复制' : '文字稿已复制'); }
+  if (a === 'copy') {
+    if (S.tab === 'pages' && S.cur.pages.length) { await call('meeting:copy', S.id, 'pages'); return toast('画面上的文字已复制'); }
+    await call('meeting:copy', S.id, S.tab === 'minutes' && S.cur.minutes ? 'minutes' : 'transcript'); return toast(S.tab === 'minutes' && S.cur.minutes ? '纪要已复制' : '文字稿已复制');
+  }
+  if (a === 'rescreen') { await call('meeting:rescreen', S.id); return refresh(); }
   if (a === 'export') {
     return popover(act, [
       { label: '导出纪要', sub: 'Markdown 文件', disabled: !S.cur.minutes, run: () => doExport('minutes') },
       { label: '导出文字稿', sub: '纯文本', disabled: !(S.cur.transcript?.segments || []).length, run: () => doExport('transcript') },
       { label: '纪要 + 文字稿', sub: '合在一个 Markdown 文件里', disabled: !S.cur.minutes, run: () => doExport('both') },
+      ...(S.cur.meta.screen ? [{ label: '画面上的文字', sub: '每一页认出的字，Markdown 文件', disabled: !S.cur.pages.some((p) => p.text), run: () => doExport('pages') }] : []),
       '-',
-      { label: '正式纪要（红头）', sub: '填好会议信息，导出 Word 文件', disabled: ['queued', 'transcribing'].includes(S.cur.meta.status), run: () => openFormal() },
+      { label: '正式纪要（红头）', sub: '填好会议信息，导出 Word 文件', disabled: ['queued', 'transcribing', 'screening'].includes(S.cur.meta.status), run: () => openFormal() },
     ]);
   }
   if (a === 'resum') return resumMenu(act);
@@ -1097,6 +1303,10 @@ document.addEventListener('click', async (e) => {
   if (a === 'more') {
     return popover(act, [
       { label: '重新转文字', sub: '重新识别这段录音', disabled: !S.cur.audio, run: async () => { await call('meeting:retranscribe', S.id); refresh(); } },
+      ...(S.cur.meta.screen ? [
+        { label: '重新整理画面', sub: '重新抽出每一页并认字，不动纪要', disabled: BUSY.includes(S.cur.meta.status), run: async () => { await call('meeting:rescreen', S.id); refresh(); } },
+        { label: IS_MAC ? '在访达中显示视频' : '打开视频所在的文件夹', disabled: !S.cur.video, run: () => call('meeting:openVideo', S.id) },
+      ] : []),
       { label: IS_MAC ? '在访达中显示' : '打开所在文件夹', run: () => call('meeting:reveal', S.id) },
       '-',
       { label: '删除这场会议', danger: true, run: async () => { if (await call('meeting:delete', S.id)) { if (audio) audio.pause(); S.view = 'home'; S.id = null; S.cur = null; refresh(); } } },
@@ -1133,6 +1343,7 @@ window.addEventListener('drop', async (e) => {
 });
 
 api.on('meetings:changed', () => { refresh(); });
+api.on('rec:warn', (w) => { if (w?.type === 'video') toast('录屏写入出错，已停止录屏；录音不受影响（' + w.error + '）', 'err'); });
 api.on('live', (m) => {
   const r = S.rec; if (!r) return;
   if (m.type === 'ready') r.liveReady = true;
@@ -1159,7 +1370,7 @@ api.on('meeting:progress', ({ id, progress }) => {
 
 (async () => {
   const st = await api.call('state');
-  S.meetings = st.meetings; S.settings = st.settings; S.progress = st.progress; S.modelsReady = st.modelsReady; S.accurateReady = st.accurateReady;
+  S.meetings = st.meetings; S.settings = st.settings; S.progress = st.progress; S.modelsReady = st.modelsReady; S.accurateReady = st.accurateReady; S.ocrReady = st.ocrReady;
   render();
   S.backends = await api.call('backends');
   render();

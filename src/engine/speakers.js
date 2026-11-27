@@ -7,8 +7,8 @@ const { itn } = require('./itn');
 const SR = 16000;
 const PUNCT = /[，。！？；,.!?;]$/;
 const RELIABLE = 1.5; // 这么长的句子，声纹才可靠到可以用来“定人”
-const T_NEW = 0.5; // 和已有的人都不够像 → 先当成新的人（宁可先多分，后面再合并）
-const T_MERGE = 0.65; // 两个“人”的整体声纹这么像 → 其实是同一个人
+const T_NEW = Number(process.env.SPK_NEW) || 0.5; // 和已有的人都不够像 → 先当成新的人（宁可先多分，后面再合并）
+const T_MERGE = Number(process.env.SPK_MERGE) || 0.65; // 两个“人”的整体声纹这么像 → 其实是同一个人
 const T_JOIN = 0.4; // 短句要这么像才直接归给某个人
 // 阈值是用真实会议室录音标定的（92 分钟、5 个主要发言人）：同一个人的几个分身之间相似度 0.8 以上，
 // 不同的人之间不超过 0.6；干净录音里不同的人不超过 0.25。

@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const glossary = require('./engine/glossary');
 
 class Store {
   constructor(root) {
@@ -22,13 +23,18 @@ class Store {
       apis: [], // 自己配置的 API：{ id, name, baseUrl, model, keyEnc }
       merge: false,
       localModel: '',
-      glossary: '',
+      glossary: '', // 旧版的名词表（一段文字）。现在用下面的 terms，这一项只在第一次打开新版时读一次
+      terms: null, // 名词表：[{ t 名词, k 类别, a 常被听成, hot 重点 }]
       template: '',
       recordSystem: true,
+      recordScreen: false, // 录音时同时录屏
+      screenId: '', // 录哪块屏幕（空 = 主屏幕）
+      pageOcr: true, // 认出画面上的字
       autoSummarize: true,
       asrEngine: 'accurate', // accurate：高精度（慢一些）；fast：快速
       asrHotwords: false, // 识别时把专有名词当热词（实验性：能改对指定的词，但可能让同一句里别的内容丢失）
       live: true, // 录音时实时显示文字
+      liveTidy: true, // 实时文字显示前整理：去掉嗯啊和口吃式的重复，按名词表改回常听错的词（不影响保存的文字稿）
       autoVoice: true, // 用声纹库自动认人
     };
   }
@@ -38,6 +44,8 @@ class Store {
     const d = this.defaults();
     const out = { ...d, ...s, onlineEnabled: { ...d.onlineEnabled, ...(s.onlineEnabled || {}) } };
     if (!Array.isArray(out.apis)) out.apis = [];
+    // 旧版把名词表存成一段文字：第一次读到时拆成一条一条的
+    if (!Array.isArray(out.terms)) out.terms = glossary.parseText(out.glossary);
     // 旧版设置：按新的优先顺序重排（Kimi、ZCode、DeepSeek 在前）
     if ((s.settingsVersion || 1) < 2) { out.onlineOrder = [...d.onlineOrder]; out.settingsVersion = 2; }
     const valid = new Set([...d.onlineOrder, ...out.apis.map((a) => a.id)]);
@@ -47,6 +55,7 @@ class Store {
   }
   saveSettings(patch) {
     const next = { ...this.settings(), ...patch };
+    if (patch && patch.terms !== undefined) next.terms = glossary.normalize(patch.terms);
     this._write(this.settingsFile, JSON.stringify(next, null, 2));
     return next;
   }
@@ -101,7 +110,7 @@ class Store {
     fs.mkdirSync(this.meetingDir(id), { recursive: true });
     const m = {
       id, title: '', attendees: '', createdAt: d.getTime(), duration: 0,
-      status: 'recording', // recording | queued | transcribing | summarizing | done | error
+      status: 'recording', // recording | queued | transcribing | screening | summarizing | done | error
       tracks: [], speakerNames: {}, error: '', minutesBy: '', ...meta,
     };
     this.saveMeta(m);
@@ -133,6 +142,11 @@ class Store {
     try { return fs.readFileSync(this.file(id, 'minutes.md'), 'utf8'); } catch { return ''; }
   }
   saveMinutes(id, text) { this._write(this.file(id, 'minutes.md'), text); }
+  /** 录屏里抽出的每一页：{ pages: [{ t, shot, file, thumb, same?, text?, lines? }], width, height, ocr } */
+  pages(id) {
+    try { return JSON.parse(fs.readFileSync(this.file(id, 'pages.json'), 'utf8')); } catch { return null; }
+  }
+  savePages(id, data) { this._write(this.file(id, 'pages.json'), JSON.stringify(data)); }
   remove(id) { fs.rmSync(this.meetingDir(id), { recursive: true, force: true }); }
 
   _write(file, text) {
