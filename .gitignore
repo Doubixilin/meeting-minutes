@@ -1,0 +1,7 @@
+node_modules/
+models/
+dist/
+data/
+secrets/
+.DS_Store
+*.log

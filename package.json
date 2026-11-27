@@ -1,0 +1,75 @@
+{
+  "name": "meeting-minutes",
+  "productName": "会议纪要",
+  "version": "0.1.0",
+  "description": "本机录音、本地转文字、生成会议纪要",
+  "main": "src/main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "models": "node scripts/fetch-models.js",
+    "dist:mac": "electron-builder --mac --arm64",
+    "dist:win": "electron-builder --win --x64",
+    "icon": "electron scripts/make-icon.js",
+    "test": "node test/itn.test.js && node test/regress.test.js && node test/formal.test.js && node test/win.test.js && node test/score.test.js && node test/live-stop.test.js"
+  },
+  "dependencies": {
+    "ffmpeg-static": "^5.3.0",
+    "sherpa-onnx-node": "^2.0.3"
+  },
+  "devDependencies": {
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0"
+  },
+  "author": "Doubixilin",
+  "license": "MIT",
+  "build": {
+    "appId": "com.doubixilin.meeting-minutes",
+    "productName": "会议纪要",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "models",
+        "to": "models"
+      }
+    ],
+    "asarUnpack": [
+      "node_modules/sherpa-onnx-*/**",
+      "node_modules/ffmpeg-static/**"
+    ],
+    "mac": {
+      "target": [
+        "dir"
+      ],
+      "category": "public.app-category.productivity",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "录制会议时需要使用麦克风。",
+        "NSAudioCaptureUsageDescription": "录制线上会议时需要采集电脑播放的声音。"
+      },
+      "icon": "build/icon.png"
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "signExecutable": false,
+      "icon": "build/icon.png"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "runAfterFinish": true,
+      "shortcutName": "会议纪要",
+      "artifactName": "会议纪要-安装包-${version}.${ext}"
+    }
+  }
+}

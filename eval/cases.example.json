@@ -1,0 +1,23 @@
+{
+  "cases": [
+    {
+      "id": "talk-4min",
+      "audio": "~/Downloads/某次分享.mp3",
+      "terms": ["专有名词1", "专有名词2"],
+      "note": "单人分享，主要看文字"
+    },
+    {
+      "id": "meeting-70m",
+      "audio": "~/Downloads/某次会议.mp3",
+      "start": 4200,
+      "end": 4560,
+      "note": "多人讨论，截取 70:00–76:00，看分人"
+    },
+    {
+      "id": "synthetic",
+      "audio": "../sample/meeting.wav",
+      "synthetic": true,
+      "note": "test/make-sample.sh 合成的三人会议，答案是精确的；合成声音识别偏差大，不计入合计"
+    }
+  ]
+}
