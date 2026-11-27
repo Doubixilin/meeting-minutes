@@ -38,6 +38,18 @@
       {
         "from": "models",
         "to": "models"
+      },
+      {
+        "from": "THIRD-PARTY-NOTICES.md",
+        "to": "THIRD-PARTY-NOTICES.md"
+      },
+      {
+        "from": "LICENSE",
+        "to": "LICENSE.txt"
+      },
+      {
+        "from": "licenses",
+        "to": "licenses"
       }
     ],
     "asarUnpack": [
