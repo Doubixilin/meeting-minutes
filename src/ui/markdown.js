@@ -8,13 +8,34 @@
     t = t.replace(/`([^`]+)`/g, '<code>$1</code>');
     t = t.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     t = t.replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<em>$2</em>');
-    t = t.replace(/（存疑）/g, '<span class="doubt">（存疑）</span>');
     return t;
   }
 
-  const cells = (line) => line.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+  function cells(line) {
+    const body = line.trim().slice(1, -1);
+    const row = [];
+    let start = 0;
+    for (const m of body.matchAll(/\\.|\|/g)) {
+      if (m[0] !== '|') continue;
+      row.push(body.slice(start, m.index));
+      start = m.index + 1;
+    }
+    row.push(body.slice(start));
+    return row.map((c) => c.trim().replace(/\\([\\|])/g, '$1'));
+  }
 
   function render(md) {
+    const source = String(md || '');
+    const doubts = window.minuteDoubts.listDoubts(source);
+    // 先记原始 Markdown 的偏移。表格拆单元格、CRLF 与强调符号都可能改变显示位置。
+    let token = '\uE000';
+    while (source.includes(token)) token += '\uE000';
+    let pos = 0;
+    md = doubts.map((d, i) => {
+      const part = source.slice(pos, d.markerStart);
+      pos = d.markerEnd;
+      return part + token + i + token;
+    }).join('') + source.slice(pos);
     const lines = String(md || '').replace(/\r\n/g, '\n').split('\n');
     const out = [];
     let i = 0;
@@ -31,7 +52,11 @@
         const head = cells(line);
         i += 2;
         const rows = [];
-        while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) { rows.push(cells(lines[i])); i++; }
+        while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) {
+          const row = cells(lines[i++]);
+          while (head.length < row.length) head.push('');
+          rows.push(row);
+        }
         out.push('<div class="table-wrap"><table><thead><tr>' + head.map((c) => `<th>${inline(c)}</th>`).join('') + '</tr></thead><tbody>'
           + rows.map((r) => '<tr>' + head.map((_, k) => `<td>${inline(r[k] || '')}</td>`).join('') + '</tr>').join('') + '</tbody></table></div>');
         continue;
@@ -52,8 +77,12 @@
       out.push(`<p>${para.map(inline).join('<br>')}</p>`);
     }
     closeList();
-    return out.join('\n');
+    return out.join('\n').replace(new RegExp(token + '(\\d+)' + token, 'g'), (_, i) =>
+      doubtButton(doubts[i].markerStart, source.slice(doubts[i].markerStart, doubts[i].markerEnd)));
   }
 
-  window.md = { render, esc };
+  function doubtButton(start, marker, field = 'minutes') {
+    return `<button type="button" class="doubt" data-marker-start="${start}" data-doubt-field="${field}" title="选择候选或手动修改">${esc(marker)}</button>`;
+  }
+  window.md = { render, esc, doubtButton };
 })();

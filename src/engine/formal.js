@@ -3,6 +3,7 @@
 // 版式：A4；页边距上 3.7、下 3.5、左 2.8、右 2.6 厘米；红头 42 磅红色；正文三号字、固定行距 28 磅（每页 22 行）；
 // 层次“一、”黑体、“（一）”楷体加粗、“1.”仿宋；末页底部版记；页码“— 1 —”单页居右、双页居左。
 const { zip } = require('./zip');
+const { listDoubts } = require('./minute-doubts');
 
 // 单位：twip（1 磅 = 20 twip）
 const PAGE = { w: 11906, h: 16838, top: 2098, right: 1474, bottom: 1985, left: 1588, footer: 992 };
@@ -119,7 +120,7 @@ function layout(data) {
 
   const issuer = d.company ? d.company + (d.dept || '').replace(/印$/, '') : '';
   const foot = d.sendTo || issuer ? { sendTo: d.sendTo, issuer, date: d.issueDate || cnDate() } : null;
-  const doubts = ((d.topic + d.body).match(/存疑/g) || []).length;
+  const doubts = listDoubts(d.topic).length + listDoubts(d.body).length;
   return { blocks, foot, fonts: d.fonts, doubts };
 }
 

@@ -105,13 +105,17 @@ function nanoThreads(threads) {
   return Math.min(threads, Math.max(2, Math.floor(os.cpus().length / 2)));
 }
 
+function usesAccurateModel(models, engine) {
+  return engine !== 'fast' && !!models.nano;
+}
+
 /**
  * @param {{engine?:'accurate'|'fast', hotwords?:string, language?:string, threads?:number}} opts
  * @returns {{engine:string, decode:(samples:Float32Array)=>Promise<{text:string,tokens:string[],times:number[]}>}}
  */
 function createAsr(sherpa, models, opts = {}) {
   const threads = opts.threads || Math.max(2, Math.min(8, os.cpus().length - 2));
-  const accurate = opts.engine !== 'fast' && !!models.nano;
+  const accurate = usesAccurateModel(models, opts.engine);
   const recognizer = new sherpa.OfflineRecognizer({
     featConfig: { sampleRate: SR, featureDim: 80 },
     modelConfig: accurate
@@ -151,4 +155,4 @@ function createAsr(sherpa, models, opts = {}) {
   };
 }
 
-module.exports = { modelPaths, hasAccurate, createAsr, cleanText, hotwordsFrom, joinLetters, stripPunct, addPunct, numbersIn, SR };
+module.exports = { modelPaths, hasAccurate, usesAccurateModel, createAsr, cleanText, hotwordsFrom, joinLetters, stripPunct, addPunct, numbersIn, SR };

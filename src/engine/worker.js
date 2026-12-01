@@ -5,14 +5,15 @@
 //   2. live:*：录音过程中边录边出字，每说完一句出一行，并粗分说话人
 const os = require('os');
 const { transcribe, isEcho } = require('./transcribe');
-const { modelPaths, createAsr } = require('./asr');
+const { modelPaths, createAsr, SR } = require('./asr');
 const voice = require('./voice');
 const { itn } = require('./itn');
 const { fixLoops } = require('./loops');
+const { createSpeechDetector, WINDOW_SIZE, MAX_SPEECH_SAMPLES } = require('./speech-segments');
 
 const port = process.parentPort;
-const SR = 16000;
-const WIN = 512;
+// Silero 确认开口时会回看约 0.35 秒，空闲时也需留住这部分原音。
+const LOOKBACK = Math.ceil(SR * 0.4 / WINDOW_SIZE) * WINDOW_SIZE;
 
 // ---------- 实时 ----------
 let live = null;
@@ -41,15 +42,11 @@ function startLive(job) {
     tracks[name] = {
       name,
       prefix: two ? (name === 'mic' ? '现场-' : '线上-') : '说话人',
-      vad: new sherpa.Vad({
-        sileroVad: { model: models.vad, threshold: 0.5, minSilenceDuration: 0.4, minSpeechDuration: 0.25, windowSize: WIN, maxSpeechDuration: 18 },
-        sampleRate: SR, numThreads: 1, debug: false,
-      }, 60),
+      vad: createSpeechDetector(sherpa, models.vad, asr.engine === 'accurate'),
+      audio: new sherpa.CircularBuffer(60 * SR), // 按绝对采样位置读原音，连续发言超过容量时会自动扩容
       left: new Float32Array(0), // 不足一个窗口的零头
       fed: 0, // 已经喂给断句器的采样数
-      speaking: false,
-      cur: [], curLen: 0, // 正在说的这一句（用于“说到一半”的预览）
-      pre: [], preLen: 0, // 开口前的一小段，避免吞掉第一个字
+      previewStart: null,
       lastPartialAt: 0,
       speakers: new voice.LiveSpeakers(job.voices || []),
       lastSpeaker: null,
@@ -68,34 +65,33 @@ function pushLive(name, pcm) {
   f.set(t.left, 0);
   for (let i = 0; i < i16.length; i++) f[t.left.length + i] = i16[i] / 32768;
   let o = 0;
-  for (; o + WIN <= f.length; o += WIN) {
-    const w = f.subarray(o, o + WIN);
-    t.vad.acceptWaveform(w);
-    t.fed += WIN;
-    const det = t.vad.isDetected();
-    if (det) {
-      if (!t.speaking) { t.speaking = true; t.cur = t.pre.slice(); t.curLen = t.preLen; t.lastPartialAt = t.curLen; }
-      t.cur.push(Float32Array.from(w)); t.curLen += WIN;
-    } else {
-      if (t.speaking) { t.speaking = false; }
-      t.pre.push(Float32Array.from(w)); t.preLen += WIN;
-      while (t.preLen > SR * 0.4) { t.preLen -= t.pre[0].length; t.pre.shift(); }
-    }
+  for (; o + WINDOW_SIZE <= f.length; o += WINDOW_SIZE) {
+    const frame = f.subarray(o, o + WINDOW_SIZE);
+    t.audio.push(frame);
+    t.vad.accept(frame);
+    t.fed += WINDOW_SIZE;
     drain(t);
+    if (t.vad.isDetected()) {
+      if (t.previewStart === null) {
+        t.previewStart = t.audio.head();
+        t.lastPartialAt = t.fed - WINDOW_SIZE;
+      }
+    } else {
+      t.previewStart = null;
+      const discard = t.audio.size() - LOOKBACK;
+      if (discard > 0) t.audio.pop(discard);
+    }
   }
   t.left = f.slice(o);
+  pump();
   maybePartial(t);
 }
 
-function drain(t, kick = true) {
-  while (!t.vad.isEmpty()) {
-    const seg = t.vad.front(false);
-    live.queue.push({ t, start: seg.start, samples: Float32Array.from(seg.samples) });
-    t.vad.pop();
-    // 这一句已经交出去了；如果还在接着说（太长被强制断开），预览从头再攒
-    t.cur = []; t.curLen = 0; t.lastPartialAt = 0;
-  }
-  if (kick) pump();
+function drain(t) {
+  t.vad.drain((start, length) => {
+    if (start < t.audio.head() || start + length > t.fed) throw new Error('检测到的语音超出原音缓存');
+    return t.audio.get(start, length, false);
+  }, (start, samples) => live.queue.push({ t, start, samples }));
 }
 
 // 只发一次“全部识别完”。主进程收到它才会采用实时结果，否则改用录音文件重新转写
@@ -168,17 +164,17 @@ function padTo(samples, n) {
 
 // 说到一半的预览：每多说 1 秒左右，把目前这半句识别一下显示出来
 async function maybePartial(t) {
-  if (!live || !t.speaking || live.partialBusy || live.running || live.queue.length) return;
-  if (t.curLen < SR * 0.8 || t.curLen - t.lastPartialAt < SR * 1.0) return;
+  if (!live || t.previewStart === null || live.partialBusy || live.running || live.queue.length) return;
+  if (t.fed - t.lastPartialAt < SR) return;
   live.partialBusy = true;
-  t.lastPartialAt = t.curLen;
+  t.lastPartialAt = t.fed;
   try {
-    const buf = new Float32Array(t.curLen);
-    let o = 0; for (const c of t.cur) { buf.set(c, o); o += c.length; }
-    const gen = t.cur;
+    const gen = t.previewStart;
+    const start = live.asr.engine === 'accurate' ? Math.max(gen, t.fed - MAX_SPEECH_SAMPLES) : gen;
+    const buf = t.audio.get(start, t.fed - start, false);
     const r = await live.quick.decode(buf);
     // 识别期间这一句可能已经说完并交出去了，那就不要再显示旧的半句
-    if (live && t.cur === gen && t.speaking) port.postMessage({ type: 'live:partial', track: t.name, text: r.text });
+    if (live && t.previewStart === gen) port.postMessage({ type: 'live:partial', track: t.name, text: r.text });
   } catch {} finally { if (live) live.partialBusy = false; }
 }
 
@@ -186,7 +182,7 @@ function stopLive() {
   if (!live) return port.postMessage({ type: 'live:stopped', complete: false });
   // 先把每一路剩下的声音都交给断句器并取出最后几句，再宣布“停止”。
   // 之前是刷完第一路就可能发出完成通知，另一路的最后一句还没识别就被丢掉了。
-  for (const t of Object.values(live.tracks)) { t.vad.flush(); drain(t, false); }
+  for (const t of Object.values(live.tracks)) { t.vad.flush(); drain(t); t.previewStart = null; }
   live.stopped = true;
   if (live.running) return; // 正在识别：等它把队列清空后由 pump 发完成通知
   if (live.queue.length) pump(); else finishLive();

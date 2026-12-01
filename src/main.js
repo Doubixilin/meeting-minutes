@@ -7,6 +7,7 @@ const { pathToFileURL } = require('url');
 const os = require('os');
 const { Store, WavWriter } = require('./store');
 const summarizer = require('./engine/summarize');
+const { listDoubts, resolveDoubt } = require('./engine/minute-doubts');
 const { toPlainText, fmtTime } = require('./engine/transcribe');
 const { matchVoice, cosine } = require('./engine/voice');
 const { hasAccurate, hotwordsFrom } = require('./engine/asr');
@@ -254,7 +255,7 @@ function setProgress(id, p) {
 
 function enqueue(id, what = 'all', opts, raw) {
   if (queue.some((j) => j.id === id)) return;
-  queue.push({ id, what, opts, raw });
+  queue.push({ id, what, opts, raw, originalMinutes: store.minutes(id) });
   pump();
 }
 
@@ -269,7 +270,7 @@ async function pump() {
     const s = store.settings();
     // 只是重新整理画面、而纪要已经写好了：不动纪要（可能是用户改过的）
     const keep = job.what === 'screen' && !!store.minutes(job.id);
-    if (job.what === 'summarize' || (job.what !== 'transcribe-only' && s.autoSummarize && !keep)) await doSummarize(job.id, job.opts);
+    if (job.what === 'summarize' || (job.what !== 'transcribe-only' && s.autoSummarize && !keep)) await doSummarize(job.id, job.opts, job.originalMinutes);
     else store.patch(job.id, { status: 'done' });
   } catch (e) {
     if (store.meta(job.id)) store.patch(job.id, { status: 'error', error: e.message || String(e) });
@@ -491,7 +492,13 @@ async function pickBackends(opts = {}) {
   return { backends: list, mode: s.merge ? 'merge' : 'fallback', models: {}, apis };
 }
 
-async function doSummarize(id, opts) {
+async function doSummarize(id, opts, originalMinutes) {
+  const keepEdits = () => {
+    if (store.minutes(id) === originalMinutes) return false;
+    store.patch(id, { status: 'done', error: '纪要已被手动修改，已保留你保存的版本。' });
+    return true;
+  };
+  if (keepEdits()) return;
   const text = transcriptText(id);
   if (!text) { store.saveMinutes(id, ''); store.patch(id, { status: 'done', minutesBy: '', error: '这段录音里没有识别到人声。' }); return; }
   const pick = await pickBackends(opts);
@@ -520,6 +527,7 @@ async function doSummarize(id, opts) {
       setProgress(id, { stage: 'summarizing', text: t, ratio: -1 });
     },
   });
+  if (keepEdits()) return;
   store.saveMinutes(id, r.text);
   m = store.meta(id);
   // 有的方式没成功、换了下一家：告诉用户原因，不然看不出是谁写的、为什么
@@ -820,7 +828,36 @@ function wireIpc() {
     store.saveTranscript(id, t);
     return true;
   });
-  handle('meeting:saveMinutes', (id, text) => { store.saveMinutes(id, String(text)); return true; });
+  handle('meeting:saveMinutes', (id, text, expected) => {
+    if (expected !== undefined && store.minutes(id) !== expected) throw new Error('纪要已经更新，请重新打开后编辑。');
+    store.saveMinutes(id, String(text));
+    return true;
+  });
+  handle('meeting:doubtCandidates', async (id, { field, source, markerStart }) => {
+    if (!store.meta(id)) throw new Error('会议不存在');
+    if (!['minutes', 'topic', 'body'].includes(field) || typeof source !== 'string') throw new Error('无法定位要核对的片段。');
+    if (field === 'minutes' && store.minutes(id) !== source) throw new Error('纪要已经更新，请重新打开存疑处。');
+    const item = listDoubts(source).find((doubt) => doubt.markerStart === markerStart);
+    if (!item) throw new Error('这处存疑已经变化，请重新打开核对。');
+    const transcript = transcriptText(id);
+    const screen = screenText.forPrompt(store.pages(id)?.pages);
+    if (!transcript && !screen) return { by: '', candidates: [] };
+    const pick = await pickBackends();
+    if (!pick.backends.length) throw new Error(pick.local ? '没有可用的本机模型，可以直接填写核对结果。' : '没有可用的 AI，可以直接填写核对结果。');
+    return summarizer.suggestDoubt({
+      text: item.text, context: item.context, transcript, screen,
+      glossary: glossary.forPrompt(store.settings().terms),
+      backends: pick.backends, apis: pick.apis, models: pick.models,
+    });
+  });
+  handle('meeting:resolveDoubt', (id, { field, source, markerStart, replacement }) => {
+    if (field !== 'minutes' || !store.meta(id)) throw new Error('找不到要修改的纪要。');
+    const minutes = store.minutes(id);
+    if (minutes !== source) throw new Error('纪要已经更新，请重新打开存疑处。');
+    const updated = resolveDoubt(minutes, markerStart, replacement);
+    store.saveMinutes(id, updated);
+    return updated;
+  });
   handle('meeting:delete', async (id) => {
     const m = store.meta(id);
     const r = await dialog.showMessageBox(win, { type: 'warning', buttons: ['取消', '删除'], defaultId: 0, cancelId: 0, message: `删除“${m?.title || '未命名会议'}”？`, detail: '录音、文字稿和纪要都会删除，无法恢复。' });

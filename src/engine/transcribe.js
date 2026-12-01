@@ -7,11 +7,10 @@ const os = require('os');
 const { spawn } = require('child_process');
 const voice = require('./voice');
 const { diarize } = require('./speakers');
-const { modelPaths, createAsr, cleanText } = require('./asr');
+const { modelPaths, usesAccurateModel, createAsr, cleanText, SR } = require('./asr');
+const { createSpeechDetector, WINDOW_SIZE } = require('./speech-segments');
 const { itn } = require('./itn');
 const { fixLoops } = require('./loops');
-
-const SR = 16000;
 
 // 用 ffmpeg 把任意音频解成 16k 单声道的采样（-1 到 1 之间的小数）。
 // 故意先解成 16 位整数再换算，而不是让 ffmpeg 直接给小数：
@@ -52,25 +51,16 @@ async function transcribeTrack(sherpa, models, samples, opts, onProgress) {
   let loops = 0; // 修了几段“原地打转”的识别结果
   if (!raw) {
     // 1. 断句：只留有人说话的片段
-    const vad = new sherpa.Vad({
-      sileroVad: { model: models.vad, threshold: 0.5, minSilenceDuration: 0.4, minSpeechDuration: 0.25, windowSize: 512, maxSpeechDuration: 18 },
-      sampleRate: SR, numThreads: 1, debug: false,
-    }, 60);
+    const vad = createSpeechDetector(sherpa, models.vad, usesAccurateModel(models, opts.engine));
     const pieces = [];
-    const drain = () => {
-      while (!vad.isEmpty()) {
-        const seg = vad.front(false);
-        pieces.push({ start: seg.start, samples: Float32Array.from(seg.samples) });
-        vad.pop();
-      }
-    };
-    const WIN = 512;
-    for (let i = 0; i + WIN <= samples.length; i += WIN) {
-      vad.acceptWaveform(samples.subarray(i, i + WIN));
-      drain();
+    const readOriginal = (start, length) => samples.subarray(start, start + length);
+    const addPiece = (start, audio) => pieces.push({ start, samples: audio });
+    for (let i = 0; i + WINDOW_SIZE <= samples.length; i += WINDOW_SIZE) {
+      vad.accept(samples.subarray(i, i + WINDOW_SIZE));
+      vad.drain(readOriginal, addPiece);
     }
     vad.flush();
-    drain();
+    vad.drain(readOriginal, addPiece);
     onProgress?.({ stage: 'vad', done: 1, total: 1 });
     if (!pieces.length) return { duration, segments: [], voices: {} };
 

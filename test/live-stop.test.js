@@ -38,9 +38,9 @@ const waitFor = (type, ms) => new Promise((resolve, reject) => {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // 每次 4000 个采样（0.25 秒）送一包，和真实录音一样；送完立刻停止
-async function scenario(name, tracks, feed, expectFinals) {
+async function scenario(name, tracks, feed, expectFinals, engine = 'fast') {
   events = [];
-  send({ type: 'live:start', tracks: Object.keys(tracks), modelsDir: models, voices: [], engine: 'fast' });
+  send({ type: 'live:start', tracks: Object.keys(tracks), modelsDir: models, voices: [], engine });
   await waitFor('live:ready', 30000);
   const n = Math.floor(feed * 16000 / 4000);
   for (let i = 0; i < n; i++) {
@@ -63,6 +63,37 @@ async function scenario(name, tracks, feed, expectFinals) {
   return problems.length;
 }
 
+// 长静音后才开口，再在说话中途停止。逐窗用原音重听，核对 raw 里可复用的文字和绝对词时间。
+async function accurateTail() {
+  const assert = require('node:assert/strict');
+  const { modelPaths, createAsr, SR } = require('../src/engine/asr');
+  const { fixLoops } = require('../src/engine/loops');
+  const sherpa = require('sherpa-onnx-node');
+  const modelFiles = modelPaths(models);
+  const lead = 61 * SR;
+  const pcm = new Int16Array(lead + 2.5 * SR);
+  pcm.set(speech.subarray(0, pcm.length - lead), lead);
+  const bad = await scenario('高精度，长静音后的尾句', { mic: pcm }, pcm.length / SR, ['mic'], 'accurate');
+  if (bad) return bad;
+
+  const asr = createAsr(sherpa, modelFiles, { engine: 'accurate', threads: 4 });
+  let backup;
+  for (const { raw } of events.filter((e) => e.type === 'live:final')) {
+    const start = Math.round(raw.start * SR);
+    const end = Math.round(raw.end * SR);
+    assert.ok(start >= lead - 0.4 * SR && end > lead && end <= pcm.length);
+    const source = Float32Array.from(pcm.subarray(start, end), (v) => v / 32768);
+    const expected = await fixLoops(await asr.decode(source), () => {
+      backup ||= createAsr(sherpa, modelFiles, { engine: 'fast', threads: 2 });
+      return backup.decode(source);
+    });
+    assert.equal(raw.text, expected.text);
+    assert.deepEqual(raw.tokens, expected.tokens);
+    assert.deepEqual(raw.times, expected.times.map((s) => start / SR + s));
+  }
+  return 0;
+}
+
 (async () => {
   let bad = 0;
   // 说到一半就停：最后一句只能靠“停止时收尾”才出得来
@@ -71,6 +102,7 @@ async function scenario(name, tracks, feed, expectFinals) {
   bad += await scenario('两路都说到一半就停', { mic: speech, sys: speech }, 2.5, ['mic', 'sys']);
   bad += await scenario('两路都没有声音', { mic: silence, sys: silence }, 2, []);
   bad += await scenario('只有一路（线下会议）', { mic: speech }, 2.5, ['mic']);
-  console.log(bad ? `${bad} 个场景不通过` : '全部通过（5 个场景）');
+  if (require('../src/engine/asr').hasAccurate(models)) bad += await accurateTail();
+  console.log(bad ? `${bad} 个场景不通过` : '实时转写场景全部通过');
   process.exit(bad ? 1 : 0);
 })().catch((e) => { console.error('测试出错：', e.message); process.exit(1); });

@@ -4,6 +4,7 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 const CALLS = new Set([
   'state', 'backends', 'settings:save',
   'meeting:get', 'meeting:patch', 'meeting:segment', 'meeting:saveMinutes', 'meeting:delete', 'meeting:reveal',
+  'meeting:doubtCandidates', 'meeting:resolveDoubt',
   'meeting:resummarize', 'meeting:retranscribe', 'meeting:rescreen', 'meeting:openVideo', 'meeting:copy', 'meeting:export',
   'rec:start', 'sys:video', 'screen:list', 'rec:stop', 'import:pick', 'import:files',
   'perm:mic', 'perm:status', 'perm:open', 'open:data', 'open:url',

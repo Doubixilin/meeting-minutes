@@ -1,5 +1,5 @@
 'use strict';
-/* global api, md, Recorder */
+/* global api, md, minuteDoubts, Recorder */
 const $ = (sel, el = document) => el.querySelector(sel);
 const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
 const esc = md.esc;
@@ -411,8 +411,12 @@ function showPermHelp(which) {
 }
 
 // ---------- 会议页 ----------
+let meetingRead = 0;
 async function loadMeeting(id) {
-  S.cur = await call('meeting:get', id);
+  const read = ++meetingRead;
+  const cur = await call('meeting:get', id);
+  if (S.id !== id || read !== meetingRead) return;
+  S.cur = cur;
   if (!S.cur) { S.view = 'home'; S.id = null; }
 }
 
@@ -473,6 +477,7 @@ function renderMeeting() {
     </div>` : ''}
   </div>`;
   $('.m-body').scrollTop = scroll;
+  if (S.editing && $('#min-edit')) $('#min-edit').oninput = (e) => { S.editing.draft = e.target.value; };
   if (keep.title) $('#m-title').focus();
   if (keep.att) $('#m-att').focus();
   $('#m-title').addEventListener('change', (e) => patchMeta({ title: e.target.value.trim() }));
@@ -491,7 +496,7 @@ async function patchMeta(patch) {
 function minutesHtml() {
   const c = S.cur; const m = c.meta;
   if (S.editing) {
-    return `<div class="paper editing"><textarea id="min-edit" spellcheck="false">${esc(c.minutes)}</textarea>
+    return `<div class="paper editing"><textarea id="min-edit" spellcheck="false">${esc(S.editing.draft)}</textarea>
       <div class="edit-actions"><button class="btn sm" data-act="edit-cancel">取消</button><button class="btn sm primary" data-act="edit-save">保存</button></div></div>`;
   }
   if (!c.minutes) {
@@ -676,6 +681,81 @@ function modal(html, cls = '') {
   $$('[data-close]', $('#modal-root')).forEach((b) => b.addEventListener('click', closeModal));
 }
 function closeModal() { if (formalFlush) formalFlush(); $('#modal-root').innerHTML = ''; }
+
+// 详细纪要和红头草稿都在原位置逐项确认；候选仅在用户请求后计算。
+function openDoubtReview(id, field, source, markerStart, save) {
+  if (S.id !== id || S.view !== 'meeting') return;
+  const d = minuteDoubts.listDoubts(source, field === 'minutes').find((item) => item.markerStart === markerStart);
+  if (!d) return toast('这处存疑已变化，请重新点选。', 'err');
+  const dialog = document.createElement('dialog');
+  dialog.id = 'doubt-review';
+  dialog.dataset.meeting = id;
+  dialog.setAttribute('aria-labelledby', 'doubt-title');
+  const lineStart = source.lastIndexOf('\n', d.markerStart - 1) + 1;
+  const nextLine = source.indexOf('\n', d.markerEnd);
+  const lineEnd = nextLine < 0 ? source.length : nextLine;
+  const left = Math.max(lineStart, d.markerStart - 100);
+  const right = Math.min(lineEnd, d.markerEnd + 80);
+  dialog.innerHTML = `<h2 id="doubt-title">核对存疑内容</h2>
+    <div class="review-scroll">
+      <div class="review-context">${left > lineStart ? '…' : ''}${esc(source.slice(left, d.markerStart))}<mark>${esc(source.slice(d.markerStart, d.markerEnd))}</mark>${esc(source.slice(d.markerEnd, right))}${right < lineEnd ? '…' : ''}</div>
+      <label class="review-label" for="doubt-value">确认后的文字</label>
+      <textarea class="field area" rows="2" id="doubt-value" spellcheck="false">${esc(d.text)}</textarea>
+      <div class="review-ai"><button type="button" class="btn sm" id="doubt-ask">查看 AI 候选</button><span id="doubt-status" class="muted small" role="status"></span></div>
+      <div id="doubt-choices"></div>
+      <div class="review-error" id="doubt-error" role="alert"></div>
+    </div>
+    <div class="modal-actions"><button class="btn" id="doubt-cancel">暂不处理</button><button class="btn primary" id="doubt-save">确认并移除标记</button></div>`;
+  $('#modal-root').append(dialog);
+  const input = $('#doubt-value', dialog);
+  const ask = $('#doubt-ask', dialog), status = $('#doubt-status', dialog), choices = $('#doubt-choices', dialog);
+  const submit = $('#doubt-save', dialog), cancel = $('#doubt-cancel', dialog), error = $('#doubt-error', dialog);
+  const alive = () => dialog.open && dialog.isConnected && S.view === 'meeting' && S.id === id;
+  const update = () => {
+    submit.textContent = d.text && !input.value.trim() ? '删除这处文字和标记' : '确认并移除标记';
+    submit.disabled = field === 'minutes' && d.table && /[\r\n]/.test(input.value);
+    for (const el of choices.querySelectorAll('button')) el.setAttribute('aria-pressed', 'false');
+    error.textContent = submit.disabled ? '表格单元格内请填写一行文字。' : '';
+  };
+  let saving = false;
+  let candidates = [];
+  input.addEventListener('input', update);
+  ask.onclick = async () => {
+    ask.disabled = true; error.textContent = ''; status.textContent = '正在核对会议材料…';
+    try {
+      const result = await api.call('meeting:doubtCandidates', id, { field, source, markerStart });
+      if (!alive()) return;
+      candidates = result.candidates;
+      status.textContent = candidates.length ? `候选由 ${result.by || 'AI'} 提供` : '现有材料没有可支持的候选。';
+      choices.innerHTML = candidates.map((c, i) => `<button type="button" class="review-choice" data-choice="${i}" aria-pressed="false">
+        <span class="choice-title"><strong>${esc(c.text)}</strong><span class="choice-score">${Number.isFinite(c.probability) ? `AI 估计 ${esc(c.probability)}%` : '未给出概率'}</span></span>
+        ${c.reason ? `<span>${esc(c.reason)}</span>` : ''}
+        ${c.evidence ? `<span class="choice-evidence">${esc(c.source || '材料')} · ${esc(c.evidence)}</span>` : ''}</button>`).join('');
+    } catch (e) {
+      if (alive()) { status.textContent = ''; error.textContent = e.message; ask.disabled = false; }
+    }
+  };
+  choices.onclick = (e) => {
+    const choice = e.target.closest('[data-choice]');
+    if (!choice || saving) return;
+    input.value = candidates[Number(choice.dataset.choice)].text;
+    update(); choice.setAttribute('aria-pressed', 'true');
+  };
+  submit.onclick = async () => {
+    if (saving || !alive() || submit.disabled) return;
+    saving = true; submit.disabled = cancel.disabled = input.disabled = true; error.textContent = '';
+    try {
+      await save(input.value.trim());
+      if (alive()) { dialog.close(); toast('已确认并保存'); }
+    } catch (e) {
+      if (alive()) { error.textContent = e.message; submit.disabled = cancel.disabled = input.disabled = false; }
+    } finally { saving = false; }
+  };
+  cancel.onclick = () => dialog.close();
+  dialog.addEventListener('cancel', (e) => { if (saving) e.preventDefault(); });
+  dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  update(); dialog.showModal(); input.focus();
+}
 
 function popover(anchor, items) {
   closePopover();
@@ -1089,8 +1169,21 @@ function openApiForm(id) {
 // 左边填会议信息，右边按公文版式实时预览，导出成 Word。内容存在这场会议名下，不动原来的详细纪要。
 let formalFlush = null; // 关闭窗口前把没存的内容存掉
 
-function formalPaperHtml(L, drafting) {
-  const doubt = (s) => esc(s).replace(/（存疑）/g, '<mark>（存疑）</mark>');
+function formalPaperHtml(L, drafting, fields) {
+  // 排版会整理编号和 Markdown。议题、正文的段落与标记顺序与原字段相同。
+  const markers = ['topic', 'body'].flatMap((field) => minuteDoubts.listDoubts(fields[field], false).map((d) => ({ field, ...d })));
+  let marker = 0;
+  const doubt = (s) => {
+    let pos = 0;
+    const parts = minuteDoubts.listDoubts(s, false).map((d) => {
+      const target = markers[marker++];
+      const before = esc(s.slice(pos, d.markerStart));
+      const label = s.slice(d.markerStart, d.markerEnd);
+      pos = d.markerEnd;
+      return before + (target && !drafting ? md.doubtButton(target.markerStart, label, target.field) : `<mark>${esc(label)}</mark>`);
+    });
+    return parts.join('') + esc(s.slice(pos));
+  };
   const rows = L.blocks.map((b) => {
     if (b.t === 'red') return `<div class="fp-red ${b.ph ? 'ph' : ''}" style="font-size:${b.size}pt"><span style="transform:scaleX(${b.scale / 100})">${esc(b.text)}</span></div>`;
     if (b.t === 'sub') return `<div class="fp-sub">${esc(b.text)}</div>`;
@@ -1112,6 +1205,7 @@ async function openFormal() {
   const id = S.id;
   let st;
   try { st = await api.call('formal:get', id); } catch (e) { return toast(e.message, 'err'); }
+  if (S.id !== id || S.view !== 'meeting') return;
   const d = st.data;
   const row = (label, key, ph, extra = '') => `<label class="form-row"><span>${label}</span><input class="field" data-f="${key}" value="${esc(d[key])}" placeholder="${esc(ph)}" spellcheck="false" ${extra}></label>`;
   const area = (label, key, ph, rows) => `<label class="form-row top"><span>${label}</span><textarea class="field area" data-f="${key}" rows="${rows}" placeholder="${esc(ph)}" spellcheck="false">${esc(d[key])}</textarea></label>`;
@@ -1162,10 +1256,10 @@ async function openFormal() {
 
   const fit = () => { paper.style.zoom = Math.min(1, ($('#fm-preview').clientWidth - 28) / 794); };
   const ro = new ResizeObserver(fit); ro.observe($('#fm-preview'));
-  let doubts = 0; let last = st.layout;
-  const draw = (L) => {
-    last = L;
-    paper.innerHTML = formalPaperHtml(L, busy); fit(); doubts = L.doubts;
+  let doubts = 0; let last = st.layout; let previewFields = d;
+  const draw = (L, data = previewFields) => {
+    last = L; previewFields = data;
+    paper.innerHTML = formalPaperHtml(L, busy, data); fit(); doubts = L.doubts;
     const size = L.blocks.find((b) => b.t === 'red')?.size || 42;
     const hint = $('#fm-namehint');
     hint.hidden = size >= 36;
@@ -1177,18 +1271,40 @@ async function openFormal() {
     if (err) { status.className = 'fm-status bad'; status.textContent = err; return; }
     const parts = [];
     if (who) parts.push(`正文由 ${who} 起草，发文前请通读核对。`);
-    if (doubts) parts.push(`有 ${doubts} 处“（存疑）”，是录音里没听清的内容，核对后请改掉。`);
+    if (doubts) parts.push(`有 ${doubts} 处存疑，可点预览中的标记逐项核对。`);
     status.className = 'fm-status' + (doubts ? ' warn' : ''); status.textContent = parts.join('');
   };
   let tPrev = 0; let tSave = 0;
   const save = async () => { clearTimeout(tSave); if (!dirty) return; dirty = false; try { await api.call('formal:save', id, collect()); } catch {} };
   const changed = () => {
     dirty = true;
-    clearTimeout(tPrev); tPrev = setTimeout(async () => { try { const L = await api.call('formal:preview', collect()); if (alive()) draw(L); } catch {} }, 180);
+    clearTimeout(tPrev); tPrev = setTimeout(async () => { const data = collect(); try { const L = await api.call('formal:preview', data); if (alive() && fields.every((el) => el.value === data[el.dataset.f])) draw(L, data); } catch {} }, 180);
     clearTimeout(tSave); tSave = setTimeout(save, 900);
   };
   for (const el of fields) el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', changed);
   formalFlush = () => { formalFlush = null; ro.disconnect(); clearTimeout(tPrev); save(); };
+
+  paper.addEventListener('click', (e) => {
+    const mark = e.target.closest('.doubt');
+    if (!mark || busy) return;
+    const field = mark.dataset.doubtField;
+    const source = previewFields[field], markerStart = Number(mark.dataset.markerStart);
+    if (source !== collect()[field]) return toast('预览正在更新，请稍后再点。');
+    openDoubtReview(id, field, source, markerStart, async (value) => {
+      const data = collect();
+      if (!alive() || busy || source !== data[field]) throw new Error('草稿已变化，请重新核对这处内容。');
+      data[field] = minuteDoubts.resolveDoubt(source, markerStart, value, false);
+      clearTimeout(tSave);
+      await api.call('formal:save', id, data);
+      if (!alive()) return;
+      set(field, data[field]);
+      dirty = false;
+      try {
+        const layout = await api.call('formal:preview', data);
+        if (alive()) draw(layout, data);
+      } catch (err) { if (alive()) setStatus('', '已保存，预览更新失败：' + err.message); }
+    });
+  });
 
   const draft = async () => {
     if (busy) return;
@@ -1233,6 +1349,8 @@ api.on('formal', (m) => { if (m.id === S.id) { const el = $('#fm-busy'); if (el)
 
 // ---------- 总渲染与事件 ----------
 function render() {
+  const review = $('#doubt-review[open]');
+  if (review && (S.view !== 'meeting' || S.id !== review.dataset.meeting)) review.close();
   renderSide();
   if (S.view === 'recording' && S.rec) renderRecording();
   else if (S.view === 'meeting' && S.cur) renderMeeting();
@@ -1249,6 +1367,7 @@ async function refresh() {
 async function openMeeting(id) {
   S.id = id; S.view = 'meeting'; S.editing = false;
   await loadMeeting(id);
+  if (S.id && S.id !== id) return;
   if (S.cur) S.tab = S.cur.minutes ? 'minutes' : 'transcript';
   lastHi = -1; lastPage = -1;
   render();
@@ -1259,6 +1378,14 @@ document.addEventListener('click', async (e) => {
   if (item) return openMeeting(item.dataset.id);
   const tab = e.target.closest('[data-tab]');
   if (tab) { S.tab = tab.dataset.tab; S.editing = false; lastHi = -1; lastPage = -1; return render(); }
+  const doubt = e.target.closest('.prose .doubt');
+  if (doubt && S.cur?.meta.id === S.id) {
+    const id = S.id, source = S.cur.minutes, markerStart = Number(doubt.dataset.markerStart);
+    return openDoubtReview(id, 'minutes', source, markerStart, async (replacement) => {
+      const updated = await api.call('meeting:resolveDoubt', id, { field: 'minutes', source, markerStart, replacement });
+      if (S.id === id && S.cur) { meetingRead++; S.cur.minutes = updated; renderMeeting(); }
+    });
+  }
   const pg = e.target.closest('[data-page]');
   if (pg) return openPage(Number(pg.dataset.page));
   const lv = e.target.closest('[data-live-label]');
@@ -1312,9 +1439,13 @@ document.addEventListener('click', async (e) => {
       { label: '删除这场会议', danger: true, run: async () => { if (await call('meeting:delete', S.id)) { if (audio) audio.pause(); S.view = 'home'; S.id = null; S.cur = null; refresh(); } } },
     ]);
   }
-  if (a === 'edit') { S.editing = true; return render(); }
+  if (a === 'edit') { S.editing = { source: S.cur.minutes, draft: S.cur.minutes }; return render(); }
   if (a === 'edit-cancel') { S.editing = false; return render(); }
-  if (a === 'edit-save') { const v = $('#min-edit').value; await call('meeting:saveMinutes', S.id, v); S.cur.minutes = v; S.editing = false; render(); return toast('已保存'); }
+  if (a === 'edit-save') {
+    const id = S.id, v = $('#min-edit').value, editing = S.editing;
+    try { await call('meeting:saveMinutes', id, v, editing.source); } catch { return; }
+    if (S.id === id && S.editing === editing) { meetingRead++; S.cur.minutes = v; S.editing = false; render(); toast('已保存'); }
+  }
 });
 async function doExport(kind) { const f = await call('meeting:export', S.id, kind); if (f) toast('已导出'); }
 
@@ -1324,6 +1455,7 @@ $('#btn-import').addEventListener('click', async () => { const made = await call
 $('#btn-settings').addEventListener('click', () => openSettings());
 $('#mode-chip').addEventListener('click', () => openSettings());
 document.addEventListener('keydown', (e) => {
+  if ($('#doubt-review[open]')) return; // 原生对话框处理 Esc，保留底下的正式纪要编辑器。
   if (e.key === 'Escape') { closePopover(); closeModal(); }
   if (e.key === ' ' && audio && S.view === 'meeting' && !/INPUT|TEXTAREA|SELECT|BUTTON/.test(document.activeElement.tagName)) { e.preventDefault(); $('#p-play')?.click(); }
 });
